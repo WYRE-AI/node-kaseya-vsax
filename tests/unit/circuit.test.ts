@@ -12,7 +12,7 @@ import {
 } from '../../src/index.js';
 import { createAuthCircuitStore, type AuthCircuitState, type AuthCircuitStore } from '../../src/index.js';
 import { createHash } from 'node:crypto';
-import { assertClean, makeClient, newFetch, ok, res, TOKEN_ID, TOKEN_SECRET, type FetchMock } from '../helpers.js';
+import { BASE, assertClean, makeClient, newFetch, ok, res, TOKEN_ID, TOKEN_SECRET, type FetchMock } from '../helpers.js';
 
 describe('auth circuit breaker', () => {
   const key = (): string => 'acme.vsax.net:' + createHash('sha256').update(TOKEN_ID).digest('hex');
@@ -109,7 +109,7 @@ describe('auth circuit breaker', () => {
     expect(client.authCircuitOpen).toBe(false);
   });
 
-  it('resetAuthCircuit() closes the breaker', async () => {
+  it('resetAuthCircuit() closes the local breaker and rebinds the calling client', async () => {
     const f = newFetch().mockResolvedValueOnce(res(401)).mockResolvedValueOnce(res(401)).mockResolvedValue(ok([]));
     const { client } = makeClient(f);
     await client.devices.list().catch(() => undefined);
@@ -188,9 +188,19 @@ describe('auth circuit breaker', () => {
     });
     const f = newFetch().mockResolvedValueOnce(ok([])).mockResolvedValueOnce(res(403, { Message: 'denied' }));
     const { client } = makeClient(f, { authCircuitStore: { ...store, release } });
-    await expect(client.devices.list()).resolves.toEqual([]);
-    await expect(client.devices.list()).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN', detail: 'denied' });
-    expect(release).toHaveBeenCalledTimes(2);
+    const warning = vi.spyOn(process, 'emitWarning').mockImplementation(() => { throw new Error('warning failed'); });
+    try {
+      await expect(client.devices.list()).resolves.toEqual([]);
+      await expect(client.devices.list()).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN', detail: 'denied' });
+      expect(release).toHaveBeenCalledTimes(2);
+      expect(warning).toHaveBeenCalledTimes(2);
+      expect(warning).toHaveBeenCalledWith(
+        'Kaseya VSA X SDK: auth circuit cleanup failed; the request outcome is unchanged.',
+        { type: 'KaseyaVsaxWarning' },
+      );
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it('honors a custom threshold', async () => {
@@ -261,8 +271,14 @@ describe('auth circuit breaker', () => {
         return Promise.resolve('upstream failure');
       });
       f.mockResolvedValueOnce(response);
-      await expect(client.devices.list()).rejects.toMatchObject({ status: 500, detail: 'upstream failure' });
-      expect(store.get(key())?.inFlight).toBe(0);
+      const warning = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+      try {
+        await expect(client.devices.list()).rejects.toMatchObject({ status: 500, detail: 'upstream failure' });
+        expect(store.get(key())?.inFlight).toBe(0);
+        expect(warning).toHaveBeenCalledOnce();
+      } finally {
+        warning.mockRestore();
+      }
     });
 
     it('refuses a half-open probe when the store rejects its claim', async () => {
@@ -522,6 +538,44 @@ describe('auth circuit breaker', () => {
   describe('shared store', () => {
     const fail = (): ReturnType<typeof newFetch> =>
       newFetch().mockImplementation(() => Promise.resolve(res(401)));
+
+    it('retires existing clients between iterator pages and binds the replacement and later clients', async () => {
+      const store = createAuthCircuitStore();
+      const acquire = vi.spyOn(store, 'acquire');
+      const oldFetch = newFetch().mockResolvedValueOnce(ok([{ Identifier: 'a' }], { NextQueryLink: `${BASE}/devices?page=2` }));
+      const { client: retiring } = makeClient(oldFetch, { authCircuitStore: store });
+      const options = { authCircuitStore: store, tokenSecret: 'replacement' };
+      const f = newFetch().mockImplementation(() => Promise.resolve(ok([])));
+      const { client: replacement } = makeClient(f, options);
+      const pages = retiring.devices.listAll()[Symbol.asyncIterator]();
+      await expect(pages.next()).resolves.toEqual({ done: false, value: { Identifier: 'a' } });
+
+      replacement.resetAuthCircuit();
+      await expect(pages.next()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      await expect(retiring.devices.list()).rejects.toThrow(/retired/);
+      expect(acquire).toHaveBeenCalledOnce();
+      await expect(replacement.devices.list()).resolves.toEqual([]);
+      store.reclaim?.(Number.MAX_SAFE_INTEGER);
+      const { client: later } = makeClient(f, options);
+      await expect(later.devices.list()).resolves.toEqual([]);
+      await expect(replacement.devices.list()).resolves.toEqual([]);
+      await expect(retiring.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(oldFetch).toHaveBeenCalledOnce();
+      expect(f).toHaveBeenCalledTimes(3);
+    });
+
+    it('keeps the binding on failed reset and refuses a missing generation', async () => {
+      const store = createAuthCircuitStore();
+      const f = newFetch().mockResolvedValueOnce(ok([]));
+      const { client } = makeClient(f, { authCircuitStore: store });
+      client.resetAuthCircuit();
+      vi.spyOn(store, 'set').mockImplementationOnce(() => { throw new Error('write failed'); });
+      expect(() => client.resetAuthCircuit()).toThrow('write failed');
+      await expect(client.devices.list()).resolves.toEqual([]);
+      store.delete(key());
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f).toHaveBeenCalledOnce();
+    });
 
     it('a second client with the same host+tokenId sees the open circuit without fetching', async () => {
       const store = createAuthCircuitStore();
@@ -786,7 +840,7 @@ describe('auth circuit breaker', () => {
       expect(f).toHaveBeenCalledTimes(1);
     });
 
-    it('a store filled with expired reset markers admits a new key, but not before retainUntil', async () => {
+    it('a store filled with legacy reset markers refuses new keys even at retainUntil', async () => {
       let now = 1_000_000;
       const store = createAuthCircuitStore();
       fill(store, { failures: 0, generation: 1, updatedAt: now, retainUntil: now + 200_000 });
@@ -796,7 +850,9 @@ describe('auth circuit breaker', () => {
       await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
       expect(f).not.toHaveBeenCalled();
       now += 1;
-      await expect(client.devices.list()).resolves.toEqual([]);
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f).not.toHaveBeenCalled();
+      expect(store.get('stale0')?.generation).toBe(1);
     });
 
     it('admits a new credential at the cooldown boundary after bad credentials fill the store', async () => {
@@ -814,6 +870,16 @@ describe('auth circuit breaker', () => {
       await expect(client.devices.list()).resolves.toEqual([]);
       expect(f).toHaveBeenCalledOnce();
       expect(store.get('stale9999')?.trippedAt).toBe(1_000_000);
+    });
+
+    it('closes a tripped legacy circuit under pressure without losing its generation', () => {
+      const store = createAuthCircuitStore();
+      fill(store, { failures: 2, trippedAt: 0 });
+      store.set('stale0', { failures: 2, trippedAt: 0, generation: 2, retainUntil: 100 });
+
+      expect(store.acquire('new', 300_000)).toBe(true);
+      expect(store.get('stale0')).toEqual({ failures: 0, generation: 2, retainUntil: 100 });
+      expect(store.get('stale1')).toBeUndefined();
     });
 
     it('uses idle slots before stale failures and stale failures before half-open circuits', () => {
@@ -887,7 +953,26 @@ describe('auth circuit breaker', () => {
       for (let i = 0; i < 5; i++) await Promise.resolve();
     };
 
-    it('keeps a legacy fence through new reservations until its deadline', () => {
+    it('preserves legacy client bindings when reclaiming long after retainUntil', async () => {
+      const store = createAuthCircuitStore();
+      const oldFetch = newFetch();
+      const { client: retired } = makeClient(oldFetch, { authCircuitStore: store });
+      const marker = { failures: 0, generation: 1, retainUntil: 200 };
+      store.set(key(), marker);
+      const currentFetch = newFetch().mockResolvedValue(ok([]));
+      const { client: current } = makeClient(currentFetch, { authCircuitStore: store, tokenSecret: 'replacement' });
+      const acquire = vi.spyOn(store, 'acquire');
+
+      store.reclaim?.(Number.MAX_SAFE_INTEGER);
+      expect(store.get(key())).toEqual(marker);
+      await expect(retired.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(acquire).not.toHaveBeenCalled();
+      expect(oldFetch).not.toHaveBeenCalled();
+      await expect(current.devices.list()).resolves.toEqual([]);
+      expect(currentFetch).toHaveBeenCalledOnce();
+    });
+
+    it('keeps a legacy fence through reservations and past its deadline', () => {
       const store = createAuthCircuitStore();
       store.set('k', { failures: 0, generation: 1, retainUntil: 200 });
       expect(store.acquire('k', 100)).toBe(true);
@@ -895,7 +980,7 @@ describe('auth circuit breaker', () => {
       store.reclaim?.(199);
       expect(store.get('k')).toEqual({ failures: 0, generation: 1, retainUntil: 200, inFlight: 0 });
       store.reclaim?.(200);
-      expect(store.get('k')).toBeUndefined();
+      expect(store.get('k')).toEqual({ failures: 0, generation: 1, retainUntil: 200, inFlight: 0 });
     });
 
     it('preserves an unknown legacy count across resets and late releases', () => {
@@ -910,7 +995,7 @@ describe('auth circuit breaker', () => {
       store.reclaim?.(199);
       expect(store.get(key())).toMatchObject({ generation: 3, retainUntil: 200, inFlight: 0 });
       store.reclaim?.(200);
-      expect(store.get(key())).toBeUndefined();
+      expect(store.get(key())).toMatchObject({ generation: 3, retainUntil: 200, inFlight: 0 });
     });
 
     it('preserves reservations and the generation through writes and deletes', () => {
@@ -925,7 +1010,7 @@ describe('auth circuit breaker', () => {
       store.reclaim?.(Number.MAX_SAFE_INTEGER);
       expect(store.get('k')).toMatchObject({ generation: 1, inFlight: 1, preResetInFlight: 0 });
       store.release('k', 1);
-      expect(store.get('k')).toBeUndefined();
+      expect(store.get('k')).toMatchObject({ generation: 1, inFlight: 0, preResetInFlight: 0 });
     });
 
     it.each(['acquire', 'release'] as const)('rejects a shared store missing %s', (method) => {
@@ -979,7 +1064,7 @@ describe('auth circuit breaker', () => {
       expect(store.get(key())).toEqual(marker);
       late.resolve(res(401));
       await expect(pending).rejects.toBeInstanceOf(KaseyaVsaxAuthenticationError);
-      expect(store.get(key())).toBeUndefined();
+      expect(store.get(key())).toMatchObject({ generation: 1, inFlight: 0, preResetInFlight: 0 });
     });
 
     it('counts overlapping generations once each and releases the fence when all older calls settle', async () => {
@@ -999,7 +1084,7 @@ describe('auth circuit breaker', () => {
       expect(store.get(key())).toMatchObject({ inFlight: 1, preResetInFlight: 1 });
       first.resolve(ok([]));
       await a;
-      expect(store.get(key())).toBeUndefined();
+      expect(store.get(key())).toMatchObject({ generation: 2, inFlight: 0, preResetInFlight: 0 });
     });
 
     it('keeps a counted fence when pressure clears an elapsed trip before a late 401', async () => {
@@ -1104,14 +1189,14 @@ describe('auth circuit breaker', () => {
       expect(store.get(key())?.generation).toBe(1);
     });
 
-    it('reclaimed entries with an expired fence are deleted', () => {
+    it('reclaiming stale failures preserves the legacy generation past retainUntil', () => {
       const now = 1_000_000;
       const store = createAuthCircuitStore();
       store.set('k', { failures: 1, updatedAt: now, generation: 2, retainUntil: now + 200, cooldownMs: 100 });
       store.reclaim?.(now + 101);
       expect(store.get('k')).toEqual({ failures: 0, generation: 2, updatedAt: now, retainUntil: now + 200 });
       store.reclaim?.(now + 200);
-      expect(store.get('k')).toBeUndefined();
+      expect(store.get('k')).toEqual({ failures: 0, generation: 2, updatedAt: now, retainUntil: now + 200 });
     });
   });
 });

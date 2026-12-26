@@ -112,9 +112,13 @@ export class KaseyaVsaxClient {
   }
 
   /**
-   * Close the auth circuit breaker and start a new credential generation after token rotation.
-   * Pending attempts from the previous generation are refused, including retries.
-   * Throws if the shared store cannot save the new generation.
+   * Close the breaker and bind this client to a new credential generation. All other clients
+   * sharing the store, host and token ID retire and reject every later send, including new
+   * requests and subsequent iterator pages, without calling fetch. Clients created afterward
+   * bind to the current generation. After a server-side fix, reset the client you want to keep.
+   * Pending attempts and retries from the previous generation are refused. Requests already
+   * sent cannot be cancelled, and their verdicts are ignored. A failed store write throws
+   * without rebinding this client.
    */
   resetAuthCircuit(): void {
     this.#http.resetAuthCircuit();

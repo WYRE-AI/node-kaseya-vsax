@@ -50,7 +50,7 @@ export interface AuthCircuitState {
   inFlight?: number;
   /** Subset of inFlight admitted before the latest reset. Shared stores must persist it across transitions. */
   preResetInFlight?: number;
-  /** Legacy fence deadline (ms) when preResetInFlight is unknown. Without a deadline the fence never expires. */
+  /** Legacy deadline (ms) retained for compatibility. The built-in store never expires a nonzero generation. */
   retainUntil?: number;
 }
 
@@ -75,12 +75,12 @@ export interface AuthCircuitStore {
   acquire(key: string, now?: number): boolean;
   /**
    * Release one reservation on settlement, also reducing the reset fence count for older calls.
-   * The client ignores exceptions from release to preserve the request outcome.
+   * The client warns on release exceptions and preserves the request outcome.
    */
   release(key: string, admittedGeneration: number): void;
   /**
-   * Reclaim idle entries, stale untripped failures and inactive reset markers using the client clock (ms).
-   * Preserve outstanding calls, active fences, live probes and all tripped circuits, including half-open ones.
+   * Reclaim idle entries and stale untripped failures using the client clock (ms).
+   * Preserve outstanding calls, current generations, live probes and all tripped circuits, including half-open ones.
    */
   reclaim?(now: number): void;
 }
@@ -98,11 +98,8 @@ const DEFAULT_COOLDOWN_MS = 300_000;
  */
 export function createAuthCircuitStore(): AuthCircuitStore {
   const map = new Map<string, AuthCircuitState>();
-  const fenceActive = (v: AuthCircuitState, now?: number): boolean => {
-    if ((v.generation ?? 0) === 0) return false;
-    if (v.preResetInFlight !== undefined) return v.preResetInFlight > 0;
-    return now === undefined || v.retainUntil === undefined || now < v.retainUntil;
-  };
+  // A missing entry would let a retired generation-zero client send again.
+  const fenceActive = (v: AuthCircuitState): boolean => (v.generation ?? 0) !== 0;
   const idle = (v: AuthCircuitState): boolean =>
     (v.inFlight ?? 0) === 0 &&
     v.failures === 0 &&
@@ -123,7 +120,7 @@ export function createAuthCircuitStore(): AuthCircuitStore {
     for (const [key, v] of map) {
       if ((v.inFlight ?? 0) > 0 || v.trippedAt !== undefined || (v.probeUntil !== undefined && v.probeUntil > now)) continue;
       if (v.failures && (v.updatedAt === undefined || now - v.updatedAt < (v.cooldownMs ?? DEFAULT_COOLDOWN_MS))) continue;
-      if (!fenceActive(v, now)) {
+      if (!fenceActive(v)) {
         map.delete(key);
       } else if (!pressure && (v.failures || v.probeUntil !== undefined)) {
         // Clearing a fenced untripped failure cannot free a slot.
@@ -137,7 +134,7 @@ export function createAuthCircuitStore(): AuthCircuitStore {
       if (v.trippedAt === undefined || (v.inFlight ?? 0) !== 0) continue;
       if (now < v.trippedAt + (v.cooldownMs ?? DEFAULT_COOLDOWN_MS)) continue;
       if (v.probeUntil !== undefined && v.probeUntil > now) continue;
-      if (fenceActive(v, now)) {
+      if (fenceActive(v)) {
         map.set(key, closedMarker(v));
       } else {
         map.delete(key);

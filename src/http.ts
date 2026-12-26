@@ -137,6 +137,16 @@ function headerInt(headers: Headers, name: string): number | undefined {
   return raw.trim() !== '' && Number.isFinite(n) ? n : undefined;
 }
 
+function warnCleanupFailure(): void {
+  try {
+    process.emitWarning('Kaseya VSA X SDK: auth circuit cleanup failed; the request outcome is unchanged.', {
+      type: 'KaseyaVsaxWarning',
+    });
+  } catch {
+    // A diagnostic must never replace the request outcome.
+  }
+}
+
 /** Per-call breaker bookkeeping: the held half-open probe's ownership token and the credential generation at admission. */
 interface ProbeState {
   /** Unique token of the probe this call holds; ownership is decided by this token, never by the lease deadline. */
@@ -156,6 +166,7 @@ export class HttpClient {
   readonly #cfg: Omit<ResolvedConfig, 'tokenId' | 'tokenSecret'>;
 
   readonly #circuitKey: string | undefined;
+  #boundGeneration: number;
   #localCircuit: AuthCircuitState = { failures: 0 };
   #lastRateLimit: RateLimitInfo | undefined;
 
@@ -173,6 +184,7 @@ export class HttpClient {
       rest.authCircuitStore === undefined
         ? undefined
         : `${rest.host}:${createHash('sha256').update(tokenId, 'utf8').digest('hex')}`;
+    this.#boundGeneration = this.#getCircuit().generation ?? 0;
   }
 
   /** Most recent rate-limit headers observed. */
@@ -191,9 +203,13 @@ export class HttpClient {
   }
 
   /**
-   * Close the auth circuit breaker, clearing any open state and live probe, and start a new credential
-   * generation: 401/2xx verdicts from requests admitted before the reset are ignored, so delayed
-   * responses for a retired token secret cannot re-trip the breaker. Pending attempts cannot send.
+   * Close the breaker and bind this client to a new credential generation. All other clients
+   * sharing the store, host and token ID retire and reject every later send, including new
+   * requests and subsequent iterator pages, without calling fetch. Clients created afterward
+   * bind to the current generation. After a server-side fix, reset the client you want to keep.
+   * Pending attempts and retries from the previous generation are refused. Requests already
+   * sent cannot be cancelled, and their verdicts are ignored. A failed store write throws
+   * without rebinding this client.
    */
   resetAuthCircuit(): void {
     const current = this.#readCircuit();
@@ -206,6 +222,7 @@ export class HttpClient {
       next.preResetInFlight = next.inFlight;
     }
     this.#setCircuit(next, { required: true });
+    this.#boundGeneration = next.generation;
   }
 
   #getCircuit(): AuthCircuitState {
@@ -233,7 +250,7 @@ export class HttpClient {
       }
       return true;
     } catch (error) {
-      // Reset propagates errors. Failed claims and renewals block sending, while verdicts and release are best-effort.
+      // Reset propagates errors. Probe cleanup catches and reports them. Verdicts remain best-effort.
       if (required) throw error;
       return false;
     }
@@ -305,7 +322,7 @@ export class HttpClient {
     if (!this.#ownsProbe(state, probe)) return;
     const released: AuthCircuitState = { ...this.#carry(state), failures: state.failures };
     if (state.trippedAt !== undefined) released.trippedAt = state.trippedAt;
-    this.#setCircuit(released);
+    this.#setCircuit(released, { required: true });
   }
 
   /** Preserve the generation and reservations across transitions, and the pinned policy until close. */
@@ -334,8 +351,19 @@ export class HttpClient {
     return probe.generation !== (this.#getCircuit().generation ?? 0);
   }
 
+  #assertBound(generation: number): void {
+    if (this.#boundGeneration !== generation) {
+      throw new KaseyaVsaxAuthCircuitOpenError(
+        this.#circuitRemainingMs(),
+        "This client's credential was retired by a reset on another client. This attempt was not sent.",
+      );
+    }
+  }
+
   #assertCurrent(probe: ProbeState): void {
-    if (this.#isStale(probe)) {
+    const generation = this.#getCircuit().generation ?? 0;
+    this.#assertBound(generation);
+    if (probe.generation !== generation) {
       throw new KaseyaVsaxAuthCircuitOpenError(
         this.#circuitRemainingMs(),
         'The credential generation was reset before sending. This attempt was not sent.',
@@ -386,6 +414,7 @@ export class HttpClient {
     const now = this.#cfg.now();
     const state = store.get(key);
     const generation = state?.generation ?? 0;
+    this.#assertBound(generation);
     if (!store.acquire(key, now)) {
       throw new KaseyaVsaxAuthCircuitOpenError(this.#cfg.authCooldownMs);
     }
@@ -423,7 +452,7 @@ export class HttpClient {
       try {
         if (probe.token !== undefined) this.#releaseProbe(probe);
       } catch {
-        // A failed probe cleanup must not prevent reservation release.
+        warnCleanupFailure();
       }
       try {
         const store = this.#cfg.authCircuitStore;
@@ -431,7 +460,7 @@ export class HttpClient {
           store.release(this.#circuitKey, probe.generation);
         }
       } catch {
-        // Preserve the result or original error even if a custom store fails.
+        warnCleanupFailure();
       }
     }
   }

@@ -105,25 +105,31 @@ Webhook creation and updates require `WebhookRequest.Url`.
   the 10,000-key limit. With spare capacity, admitting a key reclaims nothing. A circuit whose cooldown
   has elapsed stays half-open and admits a single probe.
 - **Capacity pressure.** When a new key needs a slot in a full store, the built-in store first removes idle
-  entries, then stale untripped failures and inactive reset markers if needed. Only if still full does it
+  entries, then stale untripped failures if needed. Only if still full does it
   reclaim tripped circuits whose cooldown has elapsed and that have no live probe or in-flight calls.
-  An active reset fence stays in the store as a closed marker. This intentional exception to single-probe
+  Reclaiming a tripped circuit with a nonzero generation leaves a closed marker. This intentional exception to single-probe
   recovery lets a store filled with bad credentials admit new keys without a restart. If all slots remain
   protected, new keys fail with `KaseyaVsaxAuthCircuitOpenError` before fetch. Explicit `reclaim(now)`
   can clean up idle and stale untripped state but always preserves tripped circuits.
-- **Credential rotation.** Stop clients using the retired secret from starting new calls, then call
-  `resetAuthCircuit()` on the replacement sharing the same store and token ID. Each send checks
-  the generation, including on clients with a local circuit. Pending attempts and retries from an
-  earlier generation reject with `KaseyaVsaxAuthCircuitOpenError` even when the circuit is closed
-  (`retryAfterMs` is then zero). Reset cannot cancel an attempt already sent.
-  The built-in store tracks in-flight calls and ignores their
-  pre-reset 401 and 2xx responses until those calls settle, even if clients have different retry policies.
-  If the store cannot save the new generation, `resetAuthCircuit()` throws and the generation stays unchanged.
-  Custom shared stores must implement synchronous `acquire` and `release` and persist every state field,
-  including `inFlight` and `preResetInFlight`. Legacy generations without `preResetInFlight` remain
-  protected until `retainUntil`, even across resets and new calls. Without a deadline, these generations
-  occupy a store slot indefinitely. The client ignores cleanup exceptions to preserve the request
-  outcome. A store that fails to release reservations can run out of capacity.
+- **Credential rotation.** Call `resetAuthCircuit()` on the replacement client. A successful reset
+  binds the caller to a new generation and retires every other existing client sharing the same
+  store, host and token ID, even if it has the same secret. Retired clients reject every later send
+  with `KaseyaVsaxAuthCircuitOpenError` without calling fetch. This includes new requests, retries
+  and later pages of existing iterators. Clients created after the reset bind to the current generation,
+  so construct them with the replacement secret. If you fixed credentials server-side and want to
+  keep using the same client, call `resetAuthCircuit()` on that client.
+  Even on the calling client or a local circuit, pending attempts and retries admitted before reset
+  cannot send. Reset cannot cancel a request already sent. Its 401 or 2xx verdict is ignored.
+  If the store write fails, reset throws and the caller keeps its previous binding.
+- **Generation storage.** The built-in store keeps a generation marker for each reset key even
+  after all calls settle. Each marker counts toward the 10,000-key limit. Reclamation preserves every nonzero generation,
+  even for legacy markers without `preResetInFlight` and regardless of `retainUntil`. Custom shared
+  stores must implement synchronous `acquire` and `release` and persist every state field,
+  including `generation`, `inFlight` and `preResetInFlight`. A client can send only when its
+  generation matches the stored value. Losing an entry restores generation zero, which blocks
+  newer clients and can allow an old generation-zero client to send again.
+  Probe or reservation cleanup failures emit a fixed `KaseyaVsaxWarning` without changing the
+  request outcome. A store that fails to release reservations can run out of capacity.
 - **Error `detail`.** Every `KaseyaVsaxError` built from an upstream response exposes `detail`: the scrubbed,
   truncated upstream text without the `Bad request (400):` style prefix that `message` carries.
 - **Bounded retries.** 429 is retried for all methods; 502/503/504 only for idempotent ones. No retries on other 4xx or 500 and none on timeouts/network errors.
