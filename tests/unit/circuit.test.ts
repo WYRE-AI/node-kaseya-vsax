@@ -619,4 +619,71 @@ describe('auth circuit breaker', () => {
       expect(f).toHaveBeenCalledTimes(2);
     });
   });
+
+  describe('reset fence survives reclamation (security C2)', () => {
+    const key = (): string => 'acme.vsax.net:' + createHash('sha256').update(TOKEN_ID).digest('hex');
+    function deferred(): { promise: Promise<Response>; resolve: (r: Response) => void } {
+      let resolve: (r: Response) => void = () => undefined;
+      const promise = new Promise<Response>((r): void => void (resolve = r));
+      return { promise, resolve };
+    }
+    const tick = async (): Promise<void> => {
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    };
+
+    it('a late pre-reset 401 does not count after a tripped entry is reclaimed past its cooldown', async () => {
+      let now = 1_000_000;
+      const store = createAuthCircuitStore();
+      const late = deferred();
+      const f = newFetch().mockImplementationOnce(() => late.promise).mockImplementation(() => Promise.resolve(res(401)));
+      const { client } = makeClient(f, { authCircuitStore: store, now: () => now, authCooldownMs: 1_000, authFailureThreshold: 1 });
+      const lateCall = client.devices.list().catch((e: unknown) => e); // admitted before any reset: generation 0
+      await tick();
+
+      client.resetAuthCircuit(); // generation 1
+      await client.devices.list().catch(() => undefined); // threshold 1: trips, entry keeps generation 1
+      expect(store.get(key())?.generation).toBe(1);
+      expect(store.get(key())?.trippedAt).toBe(now);
+
+      now += 1_001; // cooldown elapsed, retainUntil not reached
+      store.reclaim?.(now);
+      const after = store.get(key());
+      expect(after?.generation).toBe(1);
+      expect(after?.trippedAt).toBeUndefined();
+
+      late.resolve(res(401));
+      await lateCall;
+      expect(store.get(key())?.failures ?? 0).toBe(0);
+      expect(client.authCircuitOpen).toBe(false);
+    });
+
+    it('a late pre-reset 2xx does not clear current failures while the fence is retained', async () => {
+      const now = 1_000_000;
+      const store = createAuthCircuitStore();
+      const late = deferred();
+      const f = newFetch().mockImplementationOnce(() => late.promise).mockImplementation(() => Promise.resolve(res(401)));
+      const { client } = makeClient(f, { authCircuitStore: store, now: () => now, authFailureThreshold: 2 });
+      const lateCall = client.devices.list().catch((e: unknown) => e);
+      await tick();
+
+      client.resetAuthCircuit();
+      await client.devices.list().catch(() => undefined);
+      expect(store.get(key())?.failures).toBe(1);
+      store.reclaim?.(now + 1);
+      late.resolve(ok([]));
+      await lateCall;
+      expect(store.get(key())?.failures).toBe(1);
+      expect(store.get(key())?.generation).toBe(1);
+    });
+
+    it('reclaimed entries with an expired fence are deleted', () => {
+      const now = 1_000_000;
+      const store = createAuthCircuitStore();
+      store.set('k', { failures: 1, trippedAt: now, generation: 2, retainUntil: now + 200, cooldownMs: 100 });
+      store.reclaim?.(now + 101);
+      expect(store.get('k')).toEqual({ failures: 0, generation: 2, retainUntil: now + 200 });
+      store.reclaim?.(now + 200);
+      expect(store.get('k')).toBeUndefined();
+    });
+  });
 });

@@ -88,7 +88,9 @@ const DEFAULT_COOLDOWN_MS = 300_000;
  * In-memory {@link AuthCircuitStore} with a hard cap of 10k entries.
  * Idle entries are pruned first. When capacity is needed, inactive entries are reclaimed: recorded failures
  * older than the cooldown, reset-generation markers past their retainUntil, and tripped circuits whose cooldown
- * elapsed with no live probe. An active cooldown or a live probe is never removed. If the store is still full,
+ * elapsed with no live probe. An active cooldown or a live probe is never removed. If a reclaimed entry still
+ * carries a reset generation whose retainUntil has not passed, it is replaced by a closed marker that keeps the
+ * generation fence instead of being deleted. If the store is still full,
  * a new key is refused: set() throws, and hasCapacity() returns false so the client fails closed.
  * The client calls reclaim() with its own clock before checking capacity, so injected clocks stay consistent.
  */
@@ -117,9 +119,21 @@ export function createAuthCircuitStore(): AuthCircuitStore {
       if (idle(v)) map.delete(k);
     }
   };
+  const fenceActive = (v: AuthCircuitState, now: number): boolean =>
+    (v.generation ?? 0) !== 0 && (v.retainUntil === undefined || now < v.retainUntil);
   const reclaim = (now: number): void => {
     for (const [k, v] of map) {
-      if (inactive(v, now)) map.delete(k);
+      if (!inactive(v, now)) continue;
+      if (fenceActive(v, now)) {
+        // Drop the breaker state but keep the reset fence until retainUntil, so a late response from
+        // before the reset can never match a missing entry (which reads as generation 0).
+        const marker: AuthCircuitState = { failures: 0, generation: v.generation };
+        if (v.retainUntil !== undefined) marker.retainUntil = v.retainUntil;
+        if (v.updatedAt !== undefined) marker.updatedAt = v.updatedAt;
+        map.set(k, marker);
+      } else {
+        map.delete(k);
+      }
     }
   };
   return {
