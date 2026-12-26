@@ -88,12 +88,22 @@ Resources: `devices`, `assets`, `automation.{scripts,tasks,workflows}`, `notific
   store) get `KaseyaVsaxAuthCircuitOpenError` until the probe finishes. A 2xx closes the circuit, a 401
   re-trips it for a new cooldown, and any other outcome (other HTTP error, network error, timeout) releases the
   probe so the next caller can probe. The probe is leased for `timeoutMs` plus a 1s margin (renewed to cover any retry
-  backoff), so a crashed probe cannot wedge the circuit. Pass a shared `authCircuitStore`
-  (`createAuthCircuitStore()`, hard cap of 10k entries; when space is needed, idle and inactive entries are reclaimed first (recorded failures older than the cooldown, reset markers once no pre-reset request can still be in flight, and tripped circuits whose cooldown elapsed with no live probe), an active cooldown or live probe is never removed, and a reclaimed entry that still carries an unexpired reset generation is replaced by a closed marker that keeps that fence, and if the store is still full of active entries a new key is refused and the client fails closed) so several client instances using the same
-  host + token id share one breaker; keys contain only a hash of the token id. A 2xx closes a tripped circuit only if it is the current half-open probe; a late 2xx from a request admitted before the trip does not.
-  `resetAuthCircuit()` also starts a new credential generation, so 401/2xx responses from requests admitted before the reset are ignored.
-  After rotating a token secret, stop every client that uses the retired secret and shares the store, wait for their in-flight requests to finish, then call `resetAuthCircuit()` on the replacement.
-  Clients sharing a store use the threshold and cooldown pinned by the first 401 recorded for that key until the circuit closes; custom stores must persist every state field. Under store capacity pressure, a tripped circuit reclaimed after its cooldown (with no live probe) loses its half-open state, so that key's next requests go out as normal calls instead of a single probe until the threshold trips again.
+  backoff), so a crashed probe cannot wedge the circuit.
+- **Shared circuits.** Pass the same `authCircuitStore` from `createAuthCircuitStore()` to clients using the same
+  host and token ID. The key contains the host and a hash of the token ID. The first 401 pins the threshold
+  and cooldown until the circuit closes. Only a 2xx from the current probe can close a tripped circuit.
+  Each logical call reserves capacity before sending and holds it through retries. Reservations count toward
+  the 10,000-key limit. The store reclaims idle entries, stale untripped failures and inactive reset markers
+  only under capacity pressure or on explicit `reclaim(now)`. It never reclaims tripped circuits, even after
+  cooldown. If all slots remain protected, new keys fail with `KaseyaVsaxAuthCircuitOpenError` before fetch.
+  Existing keys can still recover through a successful probe or a reset.
+- **Credential rotation.** Stop clients using the retired secret from starting new calls, then call
+  `resetAuthCircuit()` on the replacement. The built-in store tracks in-flight calls and ignores their
+  pre-reset 401 and 2xx responses until those calls settle, even if clients have different retry policies.
+  If the store cannot save the new generation, `resetAuthCircuit()` throws and the generation stays unchanged.
+  Custom stores must persist every state field. Implement both `acquire` and `release` for reservations and
+  call tracking. Without them, admission only checks `hasCapacity` when available and the reset fence uses
+  `retainUntil` based on the resetting client's settings. With such stores, let older calls finish before rotating.
 - **Error `detail`.** Every `KaseyaVsaxError` built from an upstream response exposes `detail`: the scrubbed,
   truncated upstream text without the `Bad request (400):` style prefix that `message` carries.
 - **Bounded retries.** 429 is retried for all methods; 502/503/504 only for idempotent ones. No retries on other 4xx or 500 and none on timeouts/network errors.

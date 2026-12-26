@@ -111,7 +111,10 @@ export class KaseyaVsaxClient {
     return this.#http.authCircuitOpen;
   }
 
-  /** Manually close the auth circuit breaker (e.g. after rotating the token). */
+  /**
+   * Close the auth circuit breaker and start a new credential generation after token rotation.
+   * Throws if the shared store cannot save the new generation.
+   */
   resetAuthCircuit(): void {
     this.#http.resetAuthCircuit();
   }

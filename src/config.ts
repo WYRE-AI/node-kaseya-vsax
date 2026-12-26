@@ -46,10 +46,11 @@ export interface AuthCircuitState {
   probeToken?: string;
   /** Client clock (ms) of the last write to this entry. Used to expire inactive entries. Shared stores must persist this field. */
   updatedAt?: number;
-  /**
-   * Client clock (ms) before which a reset-generation marker must be kept, so requests admitted before the
-   * reset can no longer be in flight. Shared stores must persist this field.
-   */
+  /** Admitted logical calls for this key that have not settled, including retries. Shared stores must persist it. */
+  inFlight?: number;
+  /** Subset of inFlight admitted before the latest reset. Shared stores must persist it across transitions. */
+  preResetInFlight?: number;
+  /** Fallback reset fence deadline (client clock, ms) for stores without either in-flight count. */
   retainUntil?: number;
 }
 
@@ -61,9 +62,9 @@ export interface AuthCircuitState {
 export interface AuthCircuitStore {
   /** Read the state for a key. */
   get(key: string): AuthCircuitState | undefined;
-  /** Write the state for a key. */
+  /** Write state, preserving omitted counts. Throw without changing the key if the write fails. */
   set(key: string, state: AuthCircuitState): void;
-  /** Remove the state for a key. */
+  /** Clear breaker state, preserving outstanding reservations and their generation. */
   delete(key: string): void;
   /**
    * Optional. False when a new key cannot be stored because the store is full of protected entries.
@@ -71,9 +72,15 @@ export interface AuthCircuitStore {
    */
   hasCapacity?(key: string): boolean;
   /**
-   * Optional. Reclaim inactive entries, judged by the caller's clock (ms): recorded failures older than the
-   * cooldown, reset markers past retainUntil, and tripped circuits whose cooldown elapsed with no live probe.
-   * Never removes an active cooldown or a live probe.
+   * Implement together with release. Reserve one logical call synchronously, returning false if full.
+   * Use the supplied client clock (ms) for reclamation only when space is needed.
+   */
+  acquire?(key: string, now?: number): boolean;
+  /** Release one reservation on settlement, also reducing the reset fence count for older calls. */
+  release?(key: string, admittedGeneration: number): void;
+  /**
+   * Reclaim idle entries, stale untripped failures and inactive reset markers using the client clock (ms).
+   * Preserve outstanding calls, active fences, live probes and all tripped circuits, including half-open ones.
    */
   reclaim?(now: number): void;
 }
@@ -86,81 +93,88 @@ const DEFAULT_COOLDOWN_MS = 300_000;
 
 /**
  * In-memory {@link AuthCircuitStore} with a hard cap of 10k entries.
- * Idle entries are pruned first. When capacity is needed, inactive entries are reclaimed: recorded failures
- * older than the cooldown, reset-generation markers past their retainUntil, and tripped circuits whose cooldown
- * elapsed with no live probe. An active cooldown or a live probe is never removed. If a reclaimed entry still
- * carries a reset generation whose retainUntil has not passed, it is replaced by a closed marker that keeps the
- * generation fence instead of being deleted. If the store is still full,
- * a new key is refused: set() throws, and hasCapacity() returns false so the client fails closed.
- * The client calls reclaim() with its own clock before checking capacity, so injected clocks stay consistent.
+ * Reservations count toward the cap. Only capacity pressure or explicit reclamation expires stale state.
+ * A store full of tripped circuits refuses new keys until a successful probe or reset frees space.
  */
 export function createAuthCircuitStore(): AuthCircuitStore {
   const map = new Map<string, AuthCircuitState>();
+  const fenceActive = (v: AuthCircuitState, now?: number): boolean => {
+    if ((v.generation ?? 0) === 0) return false;
+    if (v.inFlight !== undefined || v.preResetInFlight !== undefined) return (v.preResetInFlight ?? 0) > 0;
+    return now === undefined || v.retainUntil === undefined || now < v.retainUntil;
+  };
   const idle = (v: AuthCircuitState): boolean =>
-    v.failures === 0 && v.trippedAt === undefined && v.probeUntil === undefined && (v.generation ?? 0) === 0;
-  const liveProbe = (v: AuthCircuitState, now: number): boolean => v.probeUntil !== undefined && v.probeUntil > now;
-  const inactive = (v: AuthCircuitState, now: number): boolean => {
-    if (idle(v)) return true;
-    if (liveProbe(v, now)) return false;
-    const cooldown = v.cooldownMs ?? DEFAULT_COOLDOWN_MS;
-    if (v.trippedAt !== undefined) {
-      // Half-open with no live probe: the cooldown has elapsed, so the entry no longer blocks anyone by itself.
-      return now >= v.trippedAt + cooldown;
-    }
-    if ((v.generation ?? 0) !== 0 && v.failures === 0) {
-      // Reset marker: keep until no pre-reset request can still be in flight.
-      return v.retainUntil !== undefined && now >= v.retainUntil;
-    }
-    // Recorded failures that never tripped: stale once the cooldown has passed since the last write.
-    return v.updatedAt !== undefined && now - v.updatedAt >= cooldown;
-  };
-  const pruneIdle = (): void => {
-    for (const [k, v] of map) {
-      if (idle(v)) map.delete(k);
-    }
-  };
-  const fenceActive = (v: AuthCircuitState, now: number): boolean =>
-    (v.generation ?? 0) !== 0 && (v.retainUntil === undefined || now < v.retainUntil);
-  const reclaim = (now: number): void => {
-    for (const [k, v] of map) {
-      if (!inactive(v, now)) continue;
-      if (fenceActive(v, now)) {
-        // Drop the breaker state but keep the reset fence until retainUntil, so a late response from
-        // before the reset can never match a missing entry (which reads as generation 0).
+    (v.inFlight ?? 0) === 0 &&
+    v.failures === 0 &&
+    v.trippedAt === undefined &&
+    v.probeUntil === undefined &&
+    !fenceActive(v);
+
+  const reclaim = (now: number, pressure = false): void => {
+    for (const [key, v] of map) {
+      if ((v.inFlight ?? 0) > 0 || v.trippedAt !== undefined || (v.probeUntil !== undefined && v.probeUntil > now)) continue;
+      if (v.failures && (v.updatedAt === undefined || now - v.updatedAt < (v.cooldownMs ?? DEFAULT_COOLDOWN_MS))) continue;
+      if (!fenceActive(v, now)) {
+        map.delete(key);
+      } else if (!pressure && (v.failures || v.probeUntil !== undefined)) {
+        // Under pressure, changing a protected key cannot free space and a refused write must be atomic.
+        // A time-based fence can outlive an untripped failure.
         const marker: AuthCircuitState = { failures: 0, generation: v.generation };
         if (v.retainUntil !== undefined) marker.retainUntil = v.retainUntil;
         if (v.updatedAt !== undefined) marker.updatedAt = v.updatedAt;
-        map.set(k, marker);
-      } else {
-        map.delete(k);
+        map.set(key, marker);
       }
     }
   };
+  const hasCapacity = (key: string, now?: number): boolean => {
+    if (map.has(key) || map.size < AUTH_CIRCUIT_STORE_MAX_ENTRIES) return true;
+    for (const [k, v] of map) {
+      if (idle(v)) map.delete(k);
+    }
+    if (map.size >= AUTH_CIRCUIT_STORE_MAX_ENTRIES && now !== undefined) reclaim(now, true);
+    return map.size < AUTH_CIRCUIT_STORE_MAX_ENTRIES;
+  };
   return {
     reclaim,
-    hasCapacity: (key: string): boolean => {
-      if (map.has(key)) return true;
-      if (map.size < AUTH_CIRCUIT_STORE_MAX_ENTRIES) return true;
-      pruneIdle();
-      return map.size < AUTH_CIRCUIT_STORE_MAX_ENTRIES;
+    hasCapacity,
+    acquire: (key, now = Date.now()): boolean => {
+      if (!hasCapacity(key, now)) return false;
+      const v = map.get(key) ?? { failures: 0 };
+      v.inFlight = (v.inFlight ?? 0) + 1;
+      v.preResetInFlight ??= 0;
+      map.set(key, v);
+      return true;
+    },
+    release: (key, admittedGeneration): void => {
+      const v = map.get(key);
+      if (v?.inFlight === undefined || v.inFlight <= 0) return;
+      v.inFlight--;
+      if (admittedGeneration < (v.generation ?? 0)) {
+        v.preResetInFlight = Math.max(0, (v.preResetInFlight ?? 0) - 1);
+      }
+      if (idle(v)) map.delete(key);
     },
     get: (key): AuthCircuitState | undefined => {
       const s = map.get(key);
       return s === undefined ? undefined : { ...s };
     },
     set: (key, state): void => {
-      if (!map.has(key) && map.size >= AUTH_CIRCUIT_STORE_MAX_ENTRIES) {
-        pruneIdle();
-        if (map.size >= AUTH_CIRCUIT_STORE_MAX_ENTRIES && state.updatedAt !== undefined) reclaim(state.updatedAt);
-        if (map.size >= AUTH_CIRCUIT_STORE_MAX_ENTRIES) {
-          throw new Error('auth circuit store is full');
-        }
-      }
-      map.delete(key);
-      map.set(key, { ...state });
+      if (!hasCapacity(key, state.updatedAt)) throw new Error('auth circuit store is full');
+      const previous = map.get(key);
+      const next = { ...state };
+      if (previous?.inFlight !== undefined) next.inFlight ??= previous.inFlight;
+      if (previous?.preResetInFlight !== undefined) next.preResetInFlight ??= previous.preResetInFlight;
+      map.set(key, next);
     },
     delete: (key): void => {
-      map.delete(key);
+      const v = map.get(key);
+      if (v?.inFlight === undefined || v.inFlight <= 0) {
+        map.delete(key);
+        return;
+      }
+      // Current calls also need their generation to match until they settle.
+      const { inFlight, preResetInFlight, generation, retainUntil } = v;
+      map.set(key, { failures: 0, inFlight, preResetInFlight, generation, retainUntil });
     },
   };
 }
