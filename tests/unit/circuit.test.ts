@@ -549,4 +549,74 @@ describe('auth circuit breaker', () => {
       expect(f.mock.calls.length).toBe(before + 1);
     });
   });
+
+  describe('store reclamation (security C1)', () => {
+    const fill = (store: ReturnType<typeof createAuthCircuitStore>, state: AuthCircuitState): void => {
+      for (let i = 0; i < 10_000; i++) store.set('stale' + String(i), { ...state });
+    };
+
+    it('a store filled with stale recorded failures admits a new key without a restart', async () => {
+      let now = 1_000_000;
+      const store = createAuthCircuitStore();
+      fill(store, { failures: 1, updatedAt: now });
+      const f = newFetch().mockResolvedValue(ok([]));
+      const { client } = makeClient(f, { authCircuitStore: store, now: () => now });
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f).not.toHaveBeenCalled();
+      now += 300_000; // cooldown passed since those failures were recorded
+      await expect(client.devices.list()).resolves.toEqual([]);
+      expect(f).toHaveBeenCalledTimes(1);
+    });
+
+    it('a store filled with expired reset markers admits a new key, but not before retainUntil', async () => {
+      let now = 1_000_000;
+      const store = createAuthCircuitStore();
+      fill(store, { failures: 0, generation: 1, updatedAt: now, retainUntil: now + 200_000 });
+      const f = newFetch().mockResolvedValue(ok([]));
+      const { client } = makeClient(f, { authCircuitStore: store, now: () => now });
+      now += 199_999;
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f).not.toHaveBeenCalled();
+      now += 1;
+      await expect(client.devices.list()).resolves.toEqual([]);
+    });
+
+    it('active cooldowns are not reclaimed', async () => {
+      let now = 1_000_000;
+      const store = createAuthCircuitStore();
+      fill(store, { failures: 2, trippedAt: now, updatedAt: now, cooldownMs: 300_000 });
+      store.reclaim?.(now + 299_999);
+      expect(store.get('stale0')).toBeDefined();
+      const f = newFetch().mockResolvedValue(ok([]));
+      const { client } = makeClient(f, { authCircuitStore: store, now: () => now });
+      now += 299_999;
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f).not.toHaveBeenCalled();
+      expect(store.get('stale9999')).toBeDefined();
+    });
+
+    it('live probes are not reclaimed even after the cooldown elapsed', () => {
+      const now = 1_000_000;
+      const store = createAuthCircuitStore();
+      fill(store, { failures: 1, trippedAt: now, probeUntil: now + 400_000, probeToken: 'probe', cooldownMs: 300_000 });
+      store.reclaim?.(now + 350_000); // cooldown over, probe lease still live
+      expect(store.get('stale0')?.probeToken).toBe('probe');
+      store.reclaim?.(now + 400_001); // probe lease expired too
+      expect(store.get('stale0')).toBeUndefined();
+    });
+
+    it('an active cooldown on the same key still blocks after reclamation runs', async () => {
+      const now = 1_000_000;
+      const store = createAuthCircuitStore();
+      const f = newFetch().mockImplementation(() => Promise.resolve(res(401)));
+      const { client } = makeClient(f, { authCircuitStore: store, now: () => now });
+      await client.devices.list().catch(() => undefined);
+      await client.devices.list().catch(() => undefined);
+      expect(client.authCircuitOpen).toBe(true);
+      store.reclaim?.(now + 1);
+      expect(client.authCircuitOpen).toBe(true);
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f).toHaveBeenCalledTimes(2);
+    });
+  });
 });

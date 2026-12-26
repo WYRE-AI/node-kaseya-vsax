@@ -89,7 +89,7 @@ Resources: `devices`, `assets`, `automation.{scripts,tasks,workflows}`, `notific
   re-trips it for a new cooldown, and any other outcome (other HTTP error, network error, timeout) releases the
   probe so the next caller can probe. The probe is leased for `timeoutMs` plus a 1s margin (renewed to cover any retry
   backoff), so a crashed probe cannot wedge the circuit. Pass a shared `authCircuitStore`
-  (`createAuthCircuitStore()`, hard cap of 10k entries; idle entries are pruned first, and when the store is full of protected entries a new key is refused and the client fails closed) so several client instances using the same
+  (`createAuthCircuitStore()`, hard cap of 10k entries; when space is needed, idle and inactive entries are reclaimed first (recorded failures older than the cooldown, reset markers once no pre-reset request can still be in flight, and tripped circuits whose cooldown elapsed with no live probe), an active cooldown or live probe is never removed, and if the store is still full of active entries a new key is refused and the client fails closed) so several client instances using the same
   host + token id share one breaker; keys contain only a hash of the token id. A 2xx closes a tripped circuit only if it is the current half-open probe; a late 2xx from a request admitted before the trip does not.
   `resetAuthCircuit()` also starts a new credential generation, so 401/2xx responses from requests admitted before the reset are ignored.
   After rotating a token secret, stop every client that uses the retired secret and shares the store, wait for their in-flight requests to finish, then call `resetAuthCircuit()` on the replacement.

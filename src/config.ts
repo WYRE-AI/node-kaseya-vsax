@@ -44,6 +44,13 @@ export interface AuthCircuitState {
    * not the lease deadline. Shared stores must persist this field.
    */
   probeToken?: string;
+  /** Client clock (ms) of the last write to this entry. Used to expire inactive entries. Shared stores must persist this field. */
+  updatedAt?: number;
+  /**
+   * Client clock (ms) before which a reset-generation marker must be kept, so requests admitted before the
+   * reset can no longer be in flight. Shared stores must persist this field.
+   */
+  retainUntil?: number;
 }
 
 /**
@@ -63,27 +70,60 @@ export interface AuthCircuitStore {
    * The client then refuses to send (fails closed) for a key that has no entry.
    */
   hasCapacity?(key: string): boolean;
+  /**
+   * Optional. Reclaim inactive entries, judged by the caller's clock (ms): recorded failures older than the
+   * cooldown, reset markers past retainUntil, and tripped circuits whose cooldown elapsed with no live probe.
+   * Never removes an active cooldown or a live probe.
+   */
+  reclaim?(now: number): void;
 }
 
 /** Maximum entries kept by the in-memory circuit store. */
 export const AUTH_CIRCUIT_STORE_MAX_ENTRIES = 10_000;
 
+/** Default cooldown (ms), used when an entry has no pinned cooldown. */
+const DEFAULT_COOLDOWN_MS = 300_000;
+
 /**
  * In-memory {@link AuthCircuitStore} with a hard cap of 10k entries.
- * Idle entries (failures 0, not tripped, generation 0) are pruned first. Protected entries (open circuit,
- * recorded failures, reset generation) are never evicted. If the store is still full, a new key is refused:
- * set() throws, and hasCapacity() returns false so the client fails closed instead of sending untracked credentials.
+ * Idle entries are pruned first. When capacity is needed, inactive entries are reclaimed: recorded failures
+ * older than the cooldown, reset-generation markers past their retainUntil, and tripped circuits whose cooldown
+ * elapsed with no live probe. An active cooldown or a live probe is never removed. If the store is still full,
+ * a new key is refused: set() throws, and hasCapacity() returns false so the client fails closed.
+ * The client calls reclaim() with its own clock before checking capacity, so injected clocks stay consistent.
  */
 export function createAuthCircuitStore(): AuthCircuitStore {
   const map = new Map<string, AuthCircuitState>();
   const idle = (v: AuthCircuitState): boolean =>
     v.failures === 0 && v.trippedAt === undefined && v.probeUntil === undefined && (v.generation ?? 0) === 0;
+  const liveProbe = (v: AuthCircuitState, now: number): boolean => v.probeUntil !== undefined && v.probeUntil > now;
+  const inactive = (v: AuthCircuitState, now: number): boolean => {
+    if (idle(v)) return true;
+    if (liveProbe(v, now)) return false;
+    const cooldown = v.cooldownMs ?? DEFAULT_COOLDOWN_MS;
+    if (v.trippedAt !== undefined) {
+      // Half-open with no live probe: the cooldown has elapsed, so the entry no longer blocks anyone by itself.
+      return now >= v.trippedAt + cooldown;
+    }
+    if ((v.generation ?? 0) !== 0 && v.failures === 0) {
+      // Reset marker: keep until no pre-reset request can still be in flight.
+      return v.retainUntil !== undefined && now >= v.retainUntil;
+    }
+    // Recorded failures that never tripped: stale once the cooldown has passed since the last write.
+    return v.updatedAt !== undefined && now - v.updatedAt >= cooldown;
+  };
   const pruneIdle = (): void => {
     for (const [k, v] of map) {
       if (idle(v)) map.delete(k);
     }
   };
+  const reclaim = (now: number): void => {
+    for (const [k, v] of map) {
+      if (inactive(v, now)) map.delete(k);
+    }
+  };
   return {
+    reclaim,
     hasCapacity: (key: string): boolean => {
       if (map.has(key)) return true;
       if (map.size < AUTH_CIRCUIT_STORE_MAX_ENTRIES) return true;
@@ -97,6 +137,7 @@ export function createAuthCircuitStore(): AuthCircuitStore {
     set: (key, state): void => {
       if (!map.has(key) && map.size >= AUTH_CIRCUIT_STORE_MAX_ENTRIES) {
         pruneIdle();
+        if (map.size >= AUTH_CIRCUIT_STORE_MAX_ENTRIES && state.updatedAt !== undefined) reclaim(state.updatedAt);
         if (map.size >= AUTH_CIRCUIT_STORE_MAX_ENTRIES) {
           throw new Error('auth circuit store is full');
         }

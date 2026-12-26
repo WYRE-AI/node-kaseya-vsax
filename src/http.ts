@@ -197,7 +197,17 @@ export class HttpClient {
    */
   resetAuthCircuit(): void {
     const generation = (this.#getCircuit().generation ?? 0) + 1;
-    this.#setCircuit({ failures: 0, generation });
+    this.#setCircuit({ failures: 0, generation, retainUntil: this.#cfg.now() + this.#generationRetentionMs() });
+  }
+
+  /**
+   * Upper bound on how long one logical call can stay in flight: every attempt may run for timeoutMs, and
+   * retries may sleep up to the Retry-After cap (or the backoff cap). A reset marker is kept at least this long.
+   */
+  #generationRetentionMs(): number {
+    const attempts = this.#cfg.maxRetries + 1;
+    const sleepCap = Math.max(this.#cfg.maxRetryAfterSeconds * 1000, BACKOFF_MAX_MS);
+    return attempts * (this.#cfg.timeoutMs + PROBE_LEASE_MARGIN_MS) + this.#cfg.maxRetries * sleepCap + 60_000;
   }
 
   #getCircuit(): AuthCircuitState {
@@ -212,7 +222,12 @@ export class HttpClient {
       // A non-zero generation must survive the close so pre-reset responses stay fenced.
       this.#cfg.authCircuitStore.delete(this.#circuitKey);
     } else {
-      this.#cfg.authCircuitStore.set(this.#circuitKey, state);
+      try {
+        this.#cfg.authCircuitStore.set(this.#circuitKey, { ...state, updatedAt: this.#cfg.now() });
+      } catch {
+        // Store refused the write (full of active entries). The breaker state is best-effort here; the
+        // capacity check before sending already fails closed for keys that have no entry.
+      }
     }
   }
 
@@ -284,6 +299,7 @@ export class HttpClient {
   #carry(state: AuthCircuitState): AuthCircuitState {
     const out: AuthCircuitState = { failures: 0 };
     if (state.generation !== undefined) out.generation = state.generation;
+    if (state.retainUntil !== undefined) out.retainUntil = state.retainUntil;
     if (state.failureThreshold !== undefined) out.failureThreshold = state.failureThreshold;
     if (state.cooldownMs !== undefined) out.cooldownMs = state.cooldownMs;
     return out;
@@ -335,6 +351,7 @@ export class HttpClient {
       // Closing drops the pinned policy so the next trip can adopt the current configuration.
       const closed: AuthCircuitState = { failures: 0 };
       if (state.generation !== undefined) closed.generation = state.generation;
+      if (state.retainUntil !== undefined) closed.retainUntil = state.retainUntil;
       this.#setCircuit(closed);
     }
   }
@@ -347,6 +364,7 @@ export class HttpClient {
     const store = this.#cfg.authCircuitStore;
     if (this.#circuitKey === undefined || store?.hasCapacity === undefined) return;
     if (store.get(this.#circuitKey) !== undefined) return;
+    store.reclaim?.(this.#cfg.now());
     if (!store.hasCapacity(this.#circuitKey)) {
       throw new KaseyaVsaxAuthCircuitOpenError(this.#cfg.authCooldownMs);
     }
