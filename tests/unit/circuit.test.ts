@@ -352,12 +352,133 @@ describe('auth circuit breaker', () => {
       }
     });
 
-    it('evicts the oldest entries beyond 10k', () => {
+    it('does not evict entries with recorded failures beyond 10k', () => {
       const store = createAuthCircuitStore();
       for (let i = 0; i <= 10_000; i++) store.set(`k${i}`, { failures: 1 });
-      expect(store.get('k0')).toBeUndefined();
+      expect(store.get('k0')).toEqual({ failures: 1 });
       expect(store.get('k1')).toEqual({ failures: 1 });
       expect(store.get('k10000')).toEqual({ failures: 1 });
+    });
+  });
+
+  describe('round-2 review follow-ups', () => {
+    const COOLDOWN = 1_000;
+    function deferred(): { promise: Promise<Response>; resolve: (r: Response) => void } {
+      let resolve: (r: Response) => void = () => undefined;
+      const promise = new Promise<Response>((r): void => void (resolve = r));
+      return { promise, resolve };
+    }
+    const tick = async (): Promise<void> => {
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    };
+
+    it('a late 401 from a request admitted before the trip does not revoke the live probe', async () => {
+      let now = 1_000_000;
+      const late = deferred();
+      const probeResp = deferred();
+      const f = newFetch()
+        .mockImplementationOnce(() => late.promise) // admitted while closed; answers 401 after the probe starts
+        .mockImplementationOnce(() => Promise.resolve(res(401)))
+        .mockImplementationOnce(() => Promise.resolve(res(401)))
+        .mockImplementationOnce(() => probeResp.promise)
+        .mockImplementation(() => Promise.resolve(ok([])));
+      const { client } = makeClient(f, { now: () => now, authCooldownMs: COOLDOWN });
+      const lateCall = client.devices.list().catch((e: unknown) => e);
+      await tick();
+      await client.devices.list().catch(() => undefined);
+      await client.devices.list().catch(() => undefined);
+      expect(client.authCircuitOpen).toBe(true);
+      expect(f).toHaveBeenCalledTimes(3);
+
+      now += COOLDOWN + 1;
+      const probe = client.devices.list();
+      await tick();
+      expect(f).toHaveBeenCalledTimes(4); // probe admitted
+
+      late.resolve(res(401));
+      expect(await lateCall).toBeInstanceOf(KaseyaVsaxAuthenticationError);
+
+      // The probe still owns recovery: other callers stay refused and no second probe is sent.
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f).toHaveBeenCalledTimes(4);
+
+      probeResp.resolve(ok([]));
+      await expect(probe).resolves.toEqual([]);
+      expect(client.authCircuitOpen).toBe(false);
+      await expect(client.devices.list()).resolves.toEqual([]);
+    });
+
+    it('a late 401 during the cooldown does not restart it', async () => {
+      let now = 1_000_000;
+      const late = deferred();
+      const f = newFetch()
+        .mockImplementationOnce(() => late.promise)
+        .mockImplementation(() => Promise.resolve(res(401)));
+      const { client } = makeClient(f, { now: () => now, authCooldownMs: COOLDOWN });
+      const lateCall = client.devices.list().catch((e: unknown) => e);
+      await tick();
+      await client.devices.list().catch(() => undefined);
+      await client.devices.list().catch(() => undefined);
+      now += 600;
+      late.resolve(res(401));
+      await lateCall;
+      now += COOLDOWN - 600 + 1; // original cooldown over; a restarted one would still block
+      f.mockImplementation(() => Promise.resolve(ok([])));
+      await expect(client.devices.list()).resolves.toEqual([]);
+    });
+
+    it('the in-memory store never evicts an open circuit, recorded failures or a generation marker', () => {
+      const store = createAuthCircuitStore();
+      store.set('open', { failures: 2, trippedAt: 5 });
+      store.set('counting', { failures: 1 });
+      store.set('generation', { failures: 0, generation: 3 });
+      store.set('probe', { failures: 1, trippedAt: 5, probeUntil: 99 });
+      for (let i = 0; i < 10_000; i++) store.set('idle' + String(i), { failures: 0 });
+      expect(store.get('open')).toEqual({ failures: 2, trippedAt: 5 });
+      expect(store.get('counting')).toEqual({ failures: 1 });
+      expect(store.get('generation')).toEqual({ failures: 0, generation: 3 });
+      expect(store.get('probe')).toEqual({ failures: 1, trippedAt: 5, probeUntil: 99 });
+    });
+
+    it('the in-memory store still evicts idle entries beyond 10k', () => {
+      const store = createAuthCircuitStore();
+      for (let i = 0; i <= 10_000; i++) store.set('k' + String(i), { failures: 0 });
+      expect(store.get('k0')).toBeUndefined();
+      expect(store.get('k1')).toEqual({ failures: 0 });
+      expect(store.get('k10000')).toEqual({ failures: 0 });
+    });
+
+    it('a pre-reset retry does not take the new generation probe slot', async () => {
+      let now = 1_000_000;
+      let releaseSleep: () => void = () => undefined;
+      const sleepGate = new Promise<void>((r): void => void (releaseSleep = r));
+      const f = newFetch().mockResolvedValueOnce(res(429, undefined, { 'retry-after': '1' }));
+      const { client } = makeClient(f, {
+        now: () => now,
+        authCooldownMs: COOLDOWN,
+        sleep: (): Promise<void> => sleepGate,
+      });
+      const retrying = client.devices.list().catch((e: unknown) => e);
+      await tick();
+      expect(f).toHaveBeenCalledTimes(1); // 429, now sleeping before the retry
+
+      client.resetAuthCircuit();
+      // New generation trips, then its cooldown elapses so the circuit is half-open.
+      f.mockImplementation(() => Promise.resolve(res(401)));
+      await client.devices.list().catch(() => undefined);
+      await client.devices.list().catch(() => undefined);
+      expect(client.authCircuitOpen).toBe(true);
+      now += COOLDOWN + 1;
+      const before = f.mock.calls.length;
+
+      releaseSleep();
+      expect(await retrying).toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f.mock.calls.length).toBe(before); // stale retry sent nothing and claimed no slot
+
+      // A current caller can still take the probe.
+      f.mockImplementation(() => Promise.resolve(ok([])));
+      await expect(client.devices.list()).resolves.toEqual([]);
+      expect(f.mock.calls.length).toBe(before + 1);
     });
   });
 });

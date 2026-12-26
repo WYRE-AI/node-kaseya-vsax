@@ -297,6 +297,13 @@ export class HttpClient {
   #recordAuthFailure(probe: ProbeState): void {
     if (this.#isStale(probe)) return; // verdict belongs to a retired credential generation
     const state = this.#getCircuit();
+    if (state.trippedAt !== undefined) {
+      // Already tripped: only the request holding the current probe may re-trip (new cooldown, probe released).
+      // A late 401 from a request admitted before the trip must not restart the cooldown or revoke a live probe.
+      const ownsProbe =
+        probe.lease !== undefined && state.probeUntil === probe.lease && state.probeUntil > this.#cfg.now();
+      if (!ownsProbe) return;
+    }
     const failures = state.failures + 1;
     const next: AuthCircuitState = { ...this.#carry(state), failures };
     if (this.#circuitKey !== undefined) {
@@ -367,6 +374,17 @@ export class HttpClient {
     for (let attempt = 0; ; attempt++) {
       if (probe.lease !== undefined && !this.#renewProbe(probe.lease, probe)) probe.lease = undefined;
       if (probe.lease === undefined) {
+        // A retry of a call admitted before a reset must not take the new generation's probe slot: its
+        // verdict would be ignored, but current callers would be refused while it holds the slot.
+        if (probe.generation !== undefined && this.#isStale(probe)) {
+          const state = this.#getCircuit();
+          if (state.trippedAt !== undefined) {
+            const remaining = this.#circuitRemainingMs();
+            throw new KaseyaVsaxAuthCircuitOpenError(
+              remaining > 0 ? remaining : this.#cfg.timeoutMs + PROBE_LEASE_MARGIN_MS,
+            );
+          }
+        }
         const admission = this.#admit();
         if (admission.remaining > 0) throw new KaseyaVsaxAuthCircuitOpenError(admission.remaining);
         probe.lease = admission.lease;

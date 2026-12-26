@@ -92,7 +92,7 @@ Resources: `devices`, `assets`, `automation.{scripts,tasks,workflows}`, `notific
   (`createAuthCircuitStore()`, bounded to 10k entries) so several client instances using the same
   host + token id share one breaker; keys contain only a hash of the token id. A 2xx closes a tripped circuit only if it is the current half-open probe; a late 2xx from a request admitted before the trip does not.
   `resetAuthCircuit()` also starts a new credential generation, so 401/2xx responses from requests admitted before the reset are ignored.
-  After rotating a token secret, stop the retired client, wait for its in-flight requests to finish, then call `resetAuthCircuit()` on the replacement.
+  After rotating a token secret, stop every client that uses the retired secret and shares the store, wait for their in-flight requests to finish, then call `resetAuthCircuit()` on the replacement.
   Clients sharing a store use the threshold and cooldown pinned by the first 401 recorded for that key until the circuit closes; custom stores must persist every state field.
 - **Error `detail`.** Every `KaseyaVsaxError` built from an upstream response exposes `detail`: the scrubbed,
   truncated upstream text without the `Bad request (400):` style prefix that `message` carries.

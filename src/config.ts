@@ -58,7 +58,12 @@ export interface AuthCircuitStore {
 /** Maximum entries kept by the in-memory circuit store. */
 export const AUTH_CIRCUIT_STORE_MAX_ENTRIES = 10_000;
 
-/** In-memory {@link AuthCircuitStore} bounded to 10k entries (oldest-inserted evicted first). */
+/**
+ * In-memory {@link AuthCircuitStore} bounded to 10k entries (oldest-written evicted first).
+ * Entries that still matter are never evicted: an open circuit (cooldown or probe), a non-zero failure
+ * count, or a non-zero credential generation. Only idle entries (failures 0, not tripped, generation 0)
+ * are removed to enforce the cap, so the store can exceed 10k entries while more than 10k keys hold such state.
+ */
 export function createAuthCircuitStore(): AuthCircuitStore {
   const map = new Map<string, AuthCircuitState>();
   return {
@@ -69,10 +74,14 @@ export function createAuthCircuitStore(): AuthCircuitStore {
     set: (key, state): void => {
       map.delete(key); // re-insert so the most recently written entry is evicted last
       map.set(key, { ...state });
-      while (map.size > AUTH_CIRCUIT_STORE_MAX_ENTRIES) {
-        const oldest = map.keys().next();
-        if (oldest.done === true) break;
-        map.delete(oldest.value);
+      if (map.size > AUTH_CIRCUIT_STORE_MAX_ENTRIES) {
+        for (const [k, v] of map) {
+          if (map.size <= AUTH_CIRCUIT_STORE_MAX_ENTRIES) break;
+          if (k === key) continue;
+          const idle =
+            v.failures === 0 && v.trippedAt === undefined && v.probeUntil === undefined && (v.generation ?? 0) === 0;
+          if (idle) map.delete(k);
+        }
       }
     },
     delete: (key): void => {
