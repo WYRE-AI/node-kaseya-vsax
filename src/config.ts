@@ -50,7 +50,7 @@ export interface AuthCircuitState {
   inFlight?: number;
   /** Subset of inFlight admitted before the latest reset. Shared stores must persist it across transitions. */
   preResetInFlight?: number;
-  /** Fallback reset fence deadline (client clock, ms) for stores without either in-flight count. */
+  /** Legacy fence deadline (ms) when preResetInFlight is unknown. Without a deadline the fence never expires. */
   retainUntil?: number;
 }
 
@@ -66,18 +66,15 @@ export interface AuthCircuitStore {
   set(key: string, state: AuthCircuitState): void;
   /** Clear breaker state, preserving outstanding reservations and their generation. */
   delete(key: string): void;
-  /**
-   * Optional. False when a new key cannot be stored because the store is full of protected entries.
-   * The client then refuses to send (fails closed) for a key that has no entry.
-   */
+  /** Optional capacity query. Admission reserves a slot through acquire. */
   hasCapacity?(key: string): boolean;
   /**
-   * Implement together with release. Reserve one logical call synchronously, returning false if full.
+   * Reserve one logical call synchronously, returning false if full.
    * Use the supplied client clock (ms) for reclamation only when space is needed.
    */
-  acquire?(key: string, now?: number): boolean;
+  acquire(key: string, now?: number): boolean;
   /** Release one reservation on settlement, also reducing the reset fence count for older calls. */
-  release?(key: string, admittedGeneration: number): void;
+  release(key: string, admittedGeneration: number): void;
   /**
    * Reclaim idle entries, stale untripped failures and inactive reset markers using the client clock (ms).
    * Preserve outstanding calls, active fences, live probes and all tripped circuits, including half-open ones.
@@ -100,7 +97,7 @@ export function createAuthCircuitStore(): AuthCircuitStore {
   const map = new Map<string, AuthCircuitState>();
   const fenceActive = (v: AuthCircuitState, now?: number): boolean => {
     if ((v.generation ?? 0) === 0) return false;
-    if (v.inFlight !== undefined || v.preResetInFlight !== undefined) return (v.preResetInFlight ?? 0) > 0;
+    if (v.preResetInFlight !== undefined) return v.preResetInFlight > 0;
     return now === undefined || v.retainUntil === undefined || now < v.retainUntil;
   };
   const idle = (v: AuthCircuitState): boolean =>
@@ -139,9 +136,8 @@ export function createAuthCircuitStore(): AuthCircuitStore {
     hasCapacity,
     acquire: (key, now = Date.now()): boolean => {
       if (!hasCapacity(key, now)) return false;
-      const v = map.get(key) ?? { failures: 0 };
+      const v = map.get(key) ?? { failures: 0, preResetInFlight: 0 };
       v.inFlight = (v.inFlight ?? 0) + 1;
-      v.preResetInFlight ??= 0;
       map.set(key, v);
       return true;
     },
@@ -149,8 +145,8 @@ export function createAuthCircuitStore(): AuthCircuitStore {
       const v = map.get(key);
       if (v?.inFlight === undefined || v.inFlight <= 0) return;
       v.inFlight--;
-      if (admittedGeneration < (v.generation ?? 0)) {
-        v.preResetInFlight = Math.max(0, (v.preResetInFlight ?? 0) - 1);
+      if (v.preResetInFlight !== undefined && admittedGeneration < (v.generation ?? 0)) {
+        v.preResetInFlight = Math.max(0, v.preResetInFlight - 1);
       }
       if (idle(v)) map.delete(key);
     },
@@ -164,6 +160,9 @@ export function createAuthCircuitStore(): AuthCircuitStore {
       const next = { ...state };
       if (previous?.inFlight !== undefined) next.inFlight ??= previous.inFlight;
       if (previous?.preResetInFlight !== undefined) next.preResetInFlight ??= previous.preResetInFlight;
+      if (next.preResetInFlight === undefined && previous?.retainUntil !== undefined) {
+        next.retainUntil ??= previous.retainUntil;
+      }
       map.set(key, next);
     },
     delete: (key): void => {
@@ -386,6 +385,11 @@ export function resolveConfig(config: KaseyaVsaxConfig): ResolvedConfig {
     const st = config.authCircuitStore;
     if (typeof st.get !== 'function' || typeof st.set !== 'function' || typeof st.delete !== 'function') {
       throw new KaseyaVsaxConfigError('authCircuitStore must implement get, set and delete');
+    }
+    if (typeof st.acquire !== 'function' || typeof st.release !== 'function') {
+      throw new KaseyaVsaxConfigError(
+        'A shared authCircuitStore must implement acquire and release so reset fences track in-flight calls',
+      );
     }
     resolved.authCircuitStore = st;
   }

@@ -101,9 +101,10 @@ Resources: `devices`, `assets`, `automation.{scripts,tasks,workflows}`, `notific
   `resetAuthCircuit()` on the replacement. The built-in store tracks in-flight calls and ignores their
   pre-reset 401 and 2xx responses until those calls settle, even if clients have different retry policies.
   If the store cannot save the new generation, `resetAuthCircuit()` throws and the generation stays unchanged.
-  Custom stores must persist every state field. Implement both `acquire` and `release` for reservations and
-  call tracking. Without them, admission only checks `hasCapacity` when available and the reset fence uses
-  `retainUntil` based on the resetting client's settings. With such stores, let older calls finish before rotating.
+  Custom shared stores must implement synchronous `acquire` and `release` and persist every state field,
+  including `inFlight` and `preResetInFlight`. Legacy generations without `preResetInFlight` remain
+  protected until `retainUntil`, even across resets and new calls. Without a deadline, these generations
+  occupy a store slot indefinitely. Failed verdict or probe writes leave the original request outcome intact.
 - **Error `detail`.** Every `KaseyaVsaxError` built from an upstream response exposes `detail`: the scrubbed,
   truncated upstream text without the `Bad request (400):` style prefix that `message` carries.
 - **Bounded retries.** 429 is retried for all methods; 502/503/504 only for idempotent ones. No retries on other 4xx or 500 and none on timeouts/network errors.

@@ -196,41 +196,44 @@ export class HttpClient {
    * responses for a retired token secret cannot re-trip the breaker.
    */
   resetAuthCircuit(): void {
-    const current = this.#getCircuit();
-    const next: AuthCircuitState = {
-      failures: 0,
-      generation: (current.generation ?? 0) + 1,
-      retainUntil: this.#cfg.now() + this.#generationRetentionMs(),
-    };
-    const store = this.#cfg.authCircuitStore;
-    if (store?.acquire && store.release) {
+    const current = this.#readCircuit();
+    const next = this.#carry(current ?? { failures: 0 }, false);
+    next.generation = (current?.generation ?? 0) + 1;
+    // Legacy entries can count newer calls without knowing how many older calls remain.
+    if (this.#cfg.authCircuitStore !== undefined && (!current || current.preResetInFlight !== undefined)) {
       // inFlight already includes older generations. Count each outstanding call just once.
-      next.inFlight = current.inFlight ?? 0;
+      next.inFlight = current?.inFlight ?? 0;
       next.preResetInFlight = next.inFlight;
     }
-    this.#setCircuit(next);
-  }
-
-  /** Fallback for stores without reservations, based on this client's timeout and retry policy. */
-  #generationRetentionMs(): number {
-    const attempts = this.#cfg.maxRetries + 1;
-    const sleepCap = Math.max(this.#cfg.maxRetryAfterSeconds * 1000, BACKOFF_MAX_MS);
-    return attempts * (this.#cfg.timeoutMs + PROBE_LEASE_MARGIN_MS) + this.#cfg.maxRetries * sleepCap + 60_000;
+    this.#setCircuit(next, { required: true });
   }
 
   #getCircuit(): AuthCircuitState {
-    if (this.#circuitKey === undefined || this.#cfg.authCircuitStore === undefined) return this.#localCircuit;
-    return this.#cfg.authCircuitStore.get(this.#circuitKey) ?? { failures: 0 };
+    return this.#readCircuit() ?? { failures: 0 };
   }
 
-  #setCircuit(state: AuthCircuitState): void {
-    if (this.#circuitKey === undefined || this.#cfg.authCircuitStore === undefined) {
+  #readCircuit(): AuthCircuitState | undefined {
+    if (this.#circuitKey === undefined || this.#cfg.authCircuitStore === undefined) return this.#localCircuit;
+    return this.#cfg.authCircuitStore.get(this.#circuitKey);
+  }
+
+  #setCircuit(state: AuthCircuitState, { required = false } = {}): void {
+    const store = this.#cfg.authCircuitStore;
+    const key = this.#circuitKey;
+    if (key === undefined || store === undefined) {
       this.#localCircuit = state;
-    } else if (state.failures === 0 && state.trippedAt === undefined && (state.generation ?? 0) === 0) {
+      return;
+    }
+    try {
       // A non-zero generation must survive the close so pre-reset responses stay fenced.
-      this.#cfg.authCircuitStore.delete(this.#circuitKey);
-    } else {
-      this.#cfg.authCircuitStore.set(this.#circuitKey, { ...state, updatedAt: this.#cfg.now() });
+      if (state.failures === 0 && state.trippedAt === undefined && (state.generation ?? 0) === 0) {
+        store.delete(key);
+      } else {
+        store.set(key, { ...state, updatedAt: this.#cfg.now() });
+      }
+    } catch (error) {
+      // Only reset requires persistence. A refused verdict or probe write must preserve the request outcome.
+      if (required) throw error;
     }
   }
 
@@ -302,9 +305,9 @@ export class HttpClient {
   #carry(state: AuthCircuitState, keepPolicy = true): AuthCircuitState {
     const out: AuthCircuitState = { failures: 0 };
     if (state.generation !== undefined) out.generation = state.generation;
-    if (state.retainUntil !== undefined) out.retainUntil = state.retainUntil;
     if (state.inFlight !== undefined) out.inFlight = state.inFlight;
     if (state.preResetInFlight !== undefined) out.preResetInFlight = state.preResetInFlight;
+    if (state.retainUntil !== undefined) out.retainUntil = state.retainUntil;
     if (!keepPolicy) return out;
     if (state.failureThreshold !== undefined) out.failureThreshold = state.failureThreshold;
     if (state.cooldownMs !== undefined) out.cooldownMs = state.cooldownMs;
@@ -367,20 +370,10 @@ export class HttpClient {
     const now = this.#cfg.now();
     const state = store.get(key);
     const generation = state?.generation ?? 0;
-    if (store.acquire && store.release && !store.acquire(key, now)) {
+    if (!store.acquire(key, now)) {
       throw new KaseyaVsaxAuthCircuitOpenError(this.#cfg.authCooldownMs);
     }
     return { generation };
-  }
-
-  /** Stores without reservations must recheck capacity before every send, including retries. */
-  #assertStoreCapacity(): void {
-    const store = this.#cfg.authCircuitStore;
-    const key = this.#circuitKey;
-    if (key === undefined || !store?.hasCapacity || (store.acquire && store.release)) return;
-    if (store.get(key) === undefined && !store.hasCapacity(key)) {
-      throw new KaseyaVsaxAuthCircuitOpenError(this.#cfg.authCooldownMs);
-    }
   }
 
   /** Perform a request and return the unwrapped `Data`. */
@@ -415,7 +408,7 @@ export class HttpClient {
         if (probe.token !== undefined) this.#releaseProbe(probe);
       } finally {
         const store = this.#cfg.authCircuitStore;
-        if (this.#circuitKey !== undefined && store?.acquire && store.release) {
+        if (this.#circuitKey !== undefined && store !== undefined) {
           store.release(this.#circuitKey, probe.generation);
         }
       }
@@ -449,7 +442,6 @@ export class HttpClient {
       }
 
       probe.recorded401 = false;
-      this.#assertStoreCapacity();
       const { response, text } = await this.#fetchOnce(method, url, body, base, (status) => {
         // Record auth verdicts from the status line, before the body is read: a body that fails or
         // times out must not hide a 401 from the breaker.
