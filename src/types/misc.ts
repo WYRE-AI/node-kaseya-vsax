@@ -21,7 +21,7 @@ export interface AssignedCustomField {
   ContextItemId?: string;
   Id?: number;
   Name?: string;
-  Value?: string;
+  Value?: string | null;
   Type?: string;
 }
 

@@ -28,6 +28,27 @@ describe('request basics', () => {
     expect(init.body).toBeUndefined();
   });
 
+  it.each([429, 503])('keeps status %i when reading the response fails', async (status) => {
+    const response = res(status);
+    vi.spyOn(response, 'text').mockRejectedValue(new Error('stream failed'));
+    const f = newFetch().mockResolvedValue(response);
+    const { client } = makeClient(f);
+    await expect(client.devices.list()).rejects.toMatchObject({ code: 'NETWORK_ERROR', status });
+    expect(f).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the status when the body read times out', async () => {
+    const f = newFetch().mockImplementation((_url, init) => {
+      const response = res(503);
+      vi.spyOn(response, 'text').mockImplementation(() => new Promise<string>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      }));
+      return Promise.resolve(response);
+    });
+    const { client } = makeClient(f, { timeoutMs: 20 });
+    await expect(client.devices.list()).rejects.toMatchObject({ code: 'TIMEOUT', status: 503 });
+  });
+
   it('unwraps the Data envelope', async () => {
     const f = newFetch().mockResolvedValue(ok({ Identifier: 'abc', Name: 'PC' }));
     const { client } = makeClient(f);
@@ -124,6 +145,7 @@ describe('redirects', () => {
     const { client } = makeClient(f);
     const err = await client.devices.list().catch((e: unknown) => e as Error);
     expect(JSON.stringify(err)).not.toContain('evil.example');
+    if (!(err instanceof KaseyaVsaxRedirectError)) throw new Error('Expected a redirect error');
     expect(err.message).not.toContain('evil.example');
   });
 });

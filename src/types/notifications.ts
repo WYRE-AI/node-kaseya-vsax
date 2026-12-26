@@ -1,5 +1,6 @@
 import type { Loose, NotificationPriority } from './common.js';
 
+/** A notification returned by the notifications API. */
 export interface Notification {
   Id: number;
   Message?: string;
@@ -7,6 +8,7 @@ export interface Notification {
   Priority?: Loose<NotificationPriority>;
 }
 
+/** Content and priority of a notification to send. */
 export interface NotifyRequest {
   /** Instance that triggered the notification (max 100 chars). */
   InstanceId: string;
@@ -16,6 +18,7 @@ export interface NotifyRequest {
   Priority?: NotificationPriority;
 }
 
+/** Identifier assigned to a new notification. */
 export interface NotifyResult {
   NotificationId: number;
 }
@@ -39,22 +42,23 @@ export interface NotificationWebhookSecret {
 export interface NotificationWebhook {
   Id: number;
   Name?: string;
-  Description?: string;
+  Description?: string | null;
   Priorities?: Array<Loose<NotificationPriority>>;
-  OrganizationIds?: number[];
-  Headers?: Array<{ Key: string; Value: string }> | Record<string, string>;
+  OrganizationIds?: number[] | null;
+  Headers?: Array<{ Key: string; Value: string }> | Record<string, string> | null;
   Url?: string;
   CreatedAt?: string;
   Language?: Loose<'en' | 'de'>;
 }
 
+/** Delivery URL and subscription settings for creating or updating a webhook. */
 export interface WebhookRequest {
   Name: string;
   Description?: string;
   Priorities: NotificationPriority[];
-  OrganizationIds?: number[];
+  OrganizationIds?: number[] | null;
   Headers?: Array<{ Key: string; Value: string }> | Record<string, string>;
-  Url?: string;
+  Url: string;
   Language?: 'en' | 'de';
   [key: string]: unknown;
 }

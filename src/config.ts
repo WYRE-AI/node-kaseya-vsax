@@ -73,7 +73,10 @@ export interface AuthCircuitStore {
    * Use the supplied client clock (ms) for reclamation only when space is needed.
    */
   acquire(key: string, now?: number): boolean;
-  /** Release one reservation on settlement, also reducing the reset fence count for older calls. */
+  /**
+   * Release one reservation on settlement, also reducing the reset fence count for older calls.
+   * The client ignores exceptions from release to preserve the request outcome.
+   */
   release(key: string, admittedGeneration: number): void;
   /**
    * Reclaim idle entries, stale untripped failures and inactive reset markers using the client clock (ms).

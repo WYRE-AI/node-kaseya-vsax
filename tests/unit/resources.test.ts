@@ -10,6 +10,15 @@ interface Case {
   body?: unknown;
 }
 
+it.each(['customFields', 'scopes'] as const)('%s usage returns one page and passes list parameters', async (name) => {
+  const rows = [{ Id: 3 }, { Id: 4 }];
+  const f = newFetch().mockResolvedValueOnce(ok(rows));
+  const { client } = makeClient(f);
+  const result = await client[name].usage(7, { top: 2, skip: 2, filter: 'Id gt 2', orderby: 'Id desc' });
+  expect(result).toEqual(rows);
+  expect(call(f).url).toBe(`${BASE}/${name.toLowerCase()}/7/usage?$top=2&$skip=2&$filter=Id%20gt%202&$orderby=Id%20desc`);
+});
+
 const cases: Case[] = [
   { name: 'devices.list', run: (c) => c.devices.list({ top: 10, skip: 5, filter: 'IsAgentInstalled eq true', orderby: 'Name', count: true, scopeId: 7 }), method: 'GET',
     path: `/devices?scopeId=7&$top=10&$skip=5&$filter=${encodeURIComponent('IsAgentInstalled eq true')}&$orderby=Name&$count=true` },
@@ -46,8 +55,8 @@ const cases: Case[] = [
   { name: 'notifications.delete', run: (c) => c.notifications.delete(1), method: 'DELETE', path: '/notifications/1' },
   { name: 'webhooks.list', run: (c) => c.notifications.webhooks.list(), method: 'GET', path: '/notifications/webhooks' },
   { name: 'webhooks.get', run: (c) => c.notifications.webhooks.get(2), method: 'GET', path: '/notifications/webhooks/2' },
-  { name: 'webhooks.create', run: (c) => c.notifications.webhooks.create({ Name: 'w', Priorities: ['Low'] }), method: 'POST', path: '/notifications/webhooks', body: { Name: 'w', Priorities: ['Low'] } },
-  { name: 'webhooks.update', run: (c) => c.notifications.webhooks.update(2, { Name: 'w', Priorities: ['Low'] }), method: 'PUT', path: '/notifications/webhooks/2', body: { Name: 'w', Priorities: ['Low'] } },
+  { name: 'webhooks.create', run: (c) => c.notifications.webhooks.create({ Name: 'w', Priorities: ['Low'], Url: 'https://example.com/hook' }), method: 'POST', path: '/notifications/webhooks', body: { Name: 'w', Priorities: ['Low'], Url: 'https://example.com/hook' } },
+  { name: 'webhooks.update', run: (c) => c.notifications.webhooks.update(2, { Name: 'w', Priorities: ['Low'], Url: 'https://example.com/hook' }), method: 'PUT', path: '/notifications/webhooks/2', body: { Name: 'w', Priorities: ['Low'], Url: 'https://example.com/hook' } },
   { name: 'webhooks.delete', run: (c) => c.notifications.webhooks.delete(2), method: 'DELETE', path: '/notifications/webhooks/2' },
   { name: 'webhooks.regenerateSecret', run: (c) => c.notifications.webhooks.regenerateSecret(2), method: 'POST', path: '/notifications/webhooks/2/regeneratesecretkey' },
   { name: 'organizations.list', run: (c) => c.organizations.list(), method: 'GET', path: '/organizations' },
@@ -115,6 +124,7 @@ describe('resource methods hit the right method, path, query and body', () => {
     const { client } = makeClient(f);
     await expect(client.devices.move('../x', 1)).rejects.toThrow(/Invalid path parameter/);
     await expect(client.groups.delete('1/2')).rejects.toThrow(/Invalid path parameter/);
+    // @ts-expect-error Exercise runtime validation for an invalid package type.
     await expect(client.groups.getPackage(1, '..')).rejects.toThrow(/Invalid path parameter/);
     expect(f).not.toHaveBeenCalled();
   });

@@ -17,7 +17,7 @@ Sibling for VSA 9: `node-kaseya-vsa`.
 - No runtime dependencies. Global `fetch` only; tests inject `fetch`/`sleep`/`now`/`random`.
 - Never put token id/secret/Authorization/base64 credential in an error, log or enumerable property. Errors are built from `sanitizeBody` output only; never attach `cause`.
 - Every path parameter goes through `pathParam()`. Resource methods are `async` so bad params reject rather than throw synchronously.
-- Failed requests are rate-limited per source IP (IP block risk): never add retries for 4xx/500/401/403.
+- Failed requests are rate-limited per source IP (IP block risk): never retry 4xx other than 429 (including 401 and 403), or 500. Retry 429 for all methods and 502/503/504 only for idempotent methods.
 - Write methods do not gate; gating belongs in the MCP server.
 - Commits: Conventional Commits (semantic-release).
 

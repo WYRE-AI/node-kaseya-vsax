@@ -19,6 +19,28 @@ describe('secret scrubbing', () => {
     expect(scrubSecrets('nothing', [''])).toBe('nothing');
   });
 
+  const escaped = (value: string): string =>
+    '\\u' + value.charCodeAt(0).toString(16).padStart(4, '0') + value.slice(1);
+
+  it('scrubs escaped credentials in JSON keys, arrays, messages and nested values', async () => {
+    const body = '{"Message":"' + escaped(TOKEN_SECRET) + '","nested":[{"' +
+      escaped(TOKEN_ID) + '":"' + escaped(CREDENTIAL_B64) + '"}]}';
+    const { client } = makeClient(newFetch().mockResolvedValue(res(400, body)));
+    const err = (await client.devices.list().catch((e: unknown) => e)) as KaseyaVsaxError;
+    assertClean(err);
+    expect(err.detail).toBe('[REDACTED]');
+    expect(JSON.parse(err.body!)).toEqual({ Message: '[REDACTED]', nested: [{ '[REDACTED]': '[REDACTED]' }] });
+  });
+
+  it('scrubs escapes in plain text and unfinished JSON before truncating', async () => {
+    expect(scrubSecrets('echo a\\/b\\u002Bc', ['a/b+c'])).toBe('echo [REDACTED]');
+    const body = '{"error":"' + 'x'.repeat(485) + escaped(TOKEN_SECRET) + 'x'.repeat(50);
+    const { client } = makeClient(newFetch().mockResolvedValue(res(500, body)));
+    const err = (await client.devices.list().catch((e: unknown) => e)) as KaseyaVsaxError;
+    expect(err.body).toBe(body.slice(0, 495) + '[REDA…[truncated]');
+    expect(err.detail).toBe(err.body);
+  });
+
   const hostile = (): string =>
     `echo ${TOKEN_ID} / ${TOKEN_SECRET} / ${CREDENTIAL_B64} / Authorization: Basic ${CREDENTIAL_B64}`;
 

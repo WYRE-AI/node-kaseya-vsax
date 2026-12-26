@@ -193,7 +193,7 @@ export class HttpClient {
   /**
    * Close the auth circuit breaker, clearing any open state and live probe, and start a new credential
    * generation: 401/2xx verdicts from requests admitted before the reset are ignored, so delayed
-   * responses for a retired token secret cannot re-trip the breaker.
+   * responses for a retired token secret cannot re-trip the breaker. Pending attempts cannot send.
    */
   resetAuthCircuit(): void {
     const current = this.#readCircuit();
@@ -334,6 +334,15 @@ export class HttpClient {
     return probe.generation !== (this.#getCircuit().generation ?? 0);
   }
 
+  #assertCurrent(probe: ProbeState): void {
+    if (this.#isStale(probe)) {
+      throw new KaseyaVsaxAuthCircuitOpenError(
+        this.#circuitRemainingMs(),
+        'The credential generation was reset before sending. This attempt was not sent.',
+      );
+    }
+  }
+
   /** Only 401 counts: 403 is a per-resource permission failure and must not trip the global circuit. */
   #recordAuthFailure(probe: ProbeState): void {
     if (this.#isStale(probe)) return; // verdict belongs to a retired credential generation
@@ -413,11 +422,16 @@ export class HttpClient {
     } finally {
       try {
         if (probe.token !== undefined) this.#releaseProbe(probe);
-      } finally {
+      } catch {
+        // A failed probe cleanup must not prevent reservation release.
+      }
+      try {
         const store = this.#cfg.authCircuitStore;
         if (this.#circuitKey !== undefined && store !== undefined) {
           store.release(this.#circuitKey, probe.generation);
         }
+      } catch {
+        // Preserve the result or original error even if a custom store fails.
       }
     }
   }
@@ -432,24 +446,15 @@ export class HttpClient {
     for (let attempt = 0; ; attempt++) {
       if (probe.token !== undefined && !this.#renewProbe(probe)) probe.token = undefined;
       if (probe.token === undefined) {
-        // A retry of a call admitted before a reset must not take the new generation's probe slot: its
-        // verdict would be ignored, but current callers would be refused while it holds the slot.
-        if (attempt > 0 && this.#isStale(probe)) {
-          const state = this.#getCircuit();
-          if (state.trippedAt !== undefined) {
-            const remaining = this.#circuitRemainingMs();
-            throw new KaseyaVsaxAuthCircuitOpenError(
-              remaining > 0 ? remaining : this.#cfg.timeoutMs + PROBE_LEASE_MARGIN_MS,
-            );
-          }
-        }
+        // Never claim a replacement generation's half-open slot.
+        this.#assertCurrent(probe);
         const admission = this.#admit();
         if (admission.remaining > 0) throw new KaseyaVsaxAuthCircuitOpenError(admission.remaining);
         probe.token = admission.token;
       }
 
       probe.recorded401 = false;
-      const { response, text } = await this.#fetchOnce(method, url, body, base, (status) => {
+      const { response, text } = await this.#fetchOnce(method, url, body, base, probe, (status) => {
         // Record verdicts in status arrival order, even if bodies finish out of order or fail.
         if (status === 401) {
           this.#recordAuthFailure(probe);
@@ -516,6 +521,7 @@ export class HttpClient {
     url: string,
     body: unknown,
     base: KaseyaVsaxErrorOptions,
+    probe: ProbeState,
     onStatus: (status: number) => void,
   ): Promise<{ response: Response; text: string }> {
     const controller = new AbortController();
@@ -530,6 +536,8 @@ export class HttpClient {
         headers['Content-Type'] = 'application/json';
         init.body = JSON.stringify(body);
       }
+      // Serialization may invoke user code (toJSON). Check again at the actual send boundary.
+      this.#assertCurrent(probe);
       const response = await this.#cfg.fetch(url, init);
       if (
         response.type === 'opaqueredirect' ||
@@ -553,6 +561,7 @@ export class HttpClient {
         if (response.status === 403) {
           throw new KaseyaVsaxForbiddenError('Forbidden (403)', { ...base, status: 403 });
         }
+        base = { ...base, status: response.status };
         throw bodyErr;
       }
       return { response, text };

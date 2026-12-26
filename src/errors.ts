@@ -17,11 +17,33 @@ const REDACTED = '[REDACTED]';
  * fully removed.
  */
 export function scrubSecrets(text: string, secrets: readonly string[]): string {
-  let out = text;
   const sorted = [...secrets].filter((s) => s.length > 0).sort((a, b) => b.length - a.length);
-  for (const secret of sorted) out = out.split(secret).join(REDACTED);
-  // Also drop any echoed Authorization header line, whatever its value.
-  return out.replace(/authorization["']?\s*[:=]\s*(?:basic\s+|bearer\s+)?[^\s"',}]*/gi, REDACTED);
+  function redact(value: string): string {
+    for (const secret of sorted) value = value.split(secret).join(REDACTED);
+    return value.replace(/authorization["']?\s*[:=]\s*(?:basic\s+|bearer\s+)?[^\s"',}]*/gi, REDACTED);
+  }
+
+  if (!text.includes('\\')) return redact(text);
+
+  // Process JSON string tokens at any depth, including object keys. Preserve
+  // untouched escapes, duplicate keys and number precision.
+  const tokens = text.replace(/"(?:[^"\\]|\\.)*"/g, (token) => {
+    if (!token.includes('\\')) return token;
+    try {
+      const decoded = JSON.parse(token) as string;
+      const clean = redact(decoded);
+      return clean === decoded ? token : JSON.stringify(clean);
+    } catch {
+      return token;
+    }
+  });
+  const raw = redact(tokens);
+  // A truncated string or plain text may have escapes outside complete tokens.
+  const decoded = raw.replace(/\\(?:u[\da-fA-F]{4}|["\\/bfnrt])/g, (escape) =>
+    JSON.parse('"' + escape + '"') as string,
+  );
+  const clean = redact(decoded);
+  return clean === decoded ? raw : clean;
 }
 
 /** Scrub then truncate an upstream body to {@link MAX_ERROR_BODY_LENGTH}. */
@@ -148,17 +170,18 @@ export class KaseyaVsaxPaginationError extends KaseyaVsaxError {
   }
 }
 
-/** The auth circuit breaker is open; no request was sent. */
+/** The auth circuit is open or the credential generation was reset before sending. */
 export class KaseyaVsaxAuthCircuitOpenError extends KaseyaVsaxError {
   readonly retryAfterMs: number;
 
   /** Create an error carrying the time until the circuit may close. */
-  constructor(retryAfterMs: number) {
-    super(
+  constructor(
+    retryAfterMs: number,
+    message =
       'Authentication circuit breaker is open after repeated 401 responses; ' +
-        'no request was sent. Check the token, then call resetAuthCircuit() or wait for the cooldown.',
-      { code: 'AUTH_CIRCUIT_OPEN' },
-    );
+      'no request was sent. Check the token, then call resetAuthCircuit() or wait for the cooldown.',
+  ) {
+    super(message, { code: 'AUTH_CIRCUIT_OPEN' });
     this.retryAfterMs = retryAfterMs;
   }
 }

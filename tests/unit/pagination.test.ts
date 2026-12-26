@@ -114,6 +114,17 @@ describe('NextQueryLink', () => {
     await expect(client.devices.listAll({ top: 2 }).toArray()).rejects.toBeInstanceOf(KaseyaVsaxPaginationError);
   });
 
+  it('follows the first fragment link but rejects the same URL with a new fragment', async () => {
+    const link = `${BASE}/devices?$skip=1`;
+    const f = newFetch()
+      .mockResolvedValueOnce(ok(items(1), { NextQueryLink: link + '#one' }))
+      .mockResolvedValueOnce(ok(items(1, 1), { NextQueryLink: link + '#two' }));
+    const { client } = makeClient(f);
+    await expect(client.devices.listAll().toArray()).rejects.toThrow(/Repeated NextQueryLink/);
+    expect(call(f, 1).url).toBe(link);
+    expect(f).toHaveBeenCalledTimes(2);
+  });
+
   it('detects a repeated NextQueryLink', async () => {
     const f = newFetch().mockImplementation(() => Promise.resolve(ok(items(2), { NextQueryLink: link() })));
     const { client } = makeClient(f);

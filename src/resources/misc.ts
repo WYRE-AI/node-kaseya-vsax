@@ -34,9 +34,9 @@ export class CustomFieldsResource extends BaseResource {
     return this.http.request<CustomField>('GET', `/customfields/${pathParam(id, 'customFieldId')}`);
   }
 
-  /** Get where a custom field is used. */
-  async usage(id: number | string): Promise<CustomFieldUsage> {
-    return this.http.request<CustomFieldUsage>('GET', `/customfields/${pathParam(id, 'customFieldId')}/usage`);
+  /** List where a custom field is used. */
+  async usage(id: number | string, params?: ListParams): Promise<CustomFieldUsage[]> {
+    return this.getList<CustomFieldUsage>(`/customfields/${pathParam(id, 'customFieldId')}/usage`, params);
   }
 
   /** WRITE operation. */
@@ -87,9 +87,9 @@ export class ScopesResource extends BaseResource {
     return this.http.request<Scope>('GET', `/scopes/${pathParam(id, 'scopeId')}`);
   }
 
-  /** Get where a scope is used. */
-  async usage(id: number | string): Promise<ScopeUsage> {
-    return this.http.request<ScopeUsage>('GET', `/scopes/${pathParam(id, 'scopeId')}/usage`);
+  /** List where a scope is used. */
+  async usage(id: number | string, params?: ListParams): Promise<ScopeUsage[]> {
+    return this.getList<ScopeUsage>(`/scopes/${pathParam(id, 'scopeId')}/usage`, params);
   }
 }
 

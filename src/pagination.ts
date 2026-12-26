@@ -8,7 +8,7 @@
  */
 
 import { KaseyaVsaxPaginationError } from './errors.js';
-import type { HttpClient, QueryParams } from './http.js';
+import { validateNextQueryLink, type HttpClient, type QueryParams } from './http.js';
 
 /** Default page size for list requests. */
 export const DEFAULT_PAGE_SIZE = 100;
@@ -99,13 +99,14 @@ export class PaginatedIterable<T> implements AsyncIterable<T> {
             path: this.#path,
           });
         }
-        if (seenLinks.has(link) || link === nextLink) {
+        const normalized = validateNextQueryLink(link, this.#http.host).href;
+        if (seenLinks.has(normalized)) {
           throw new KaseyaVsaxPaginationError('Repeated NextQueryLink detected (pagination loop)', {
             path: this.#path,
           });
         }
-        seenLinks.add(link);
-        nextLink = link; // validated by requestNextLink before any request is sent
+        seenLinks.add(normalized);
+        nextLink = normalized;
         continue;
       }
 

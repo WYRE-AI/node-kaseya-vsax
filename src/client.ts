@@ -113,6 +113,7 @@ export class KaseyaVsaxClient {
 
   /**
    * Close the auth circuit breaker and start a new credential generation after token rotation.
+   * Pending attempts from the previous generation are refused, including retries.
    * Throws if the shared store cannot save the new generation.
    */
   resetAuthCircuit(): void {

@@ -80,11 +80,11 @@ describe('auth circuit breaker', () => {
     });
     const response = ok([]);
     const read = response.text.bind(response);
-    response.text = async (): Promise<string> => {
+    vi.spyOn(response, 'text').mockImplementation(async () => {
       started();
       await pending;
       return read();
-    };
+    });
     const f = newFetch().mockResolvedValueOnce(response).mockResolvedValueOnce(res(401)).mockResolvedValueOnce(res(401));
     const { client } = makeClient(f, { authFailureThreshold: 2 });
 
@@ -100,7 +100,7 @@ describe('auth circuit breaker', () => {
 
   it('a 2xx resets failures even when reading its body fails', async () => {
     const broken = ok([]);
-    broken.text = (): Promise<string> => Promise.reject(new Error('body stream failed'));
+    vi.spyOn(broken, 'text').mockRejectedValue(new Error('body stream failed'));
     const f = newFetch().mockResolvedValueOnce(res(401)).mockResolvedValueOnce(broken).mockResolvedValueOnce(res(401));
     const { client } = makeClient(f);
     await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthenticationError);
@@ -137,6 +137,60 @@ describe('auth circuit breaker', () => {
     // half-open probe failed -> tripped again immediately
     await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
     expect(f).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    [503, false],
+    [503, true],
+    [429, false],
+    [429, true],
+  ] as const)('blocks a %i retry after reset during backoff (shared=%s)', async (status, shared) => {
+    const store = shared ? createAuthCircuitStore() : undefined;
+    const f = newFetch().mockResolvedValueOnce(res(status)).mockResolvedValueOnce(ok([]));
+    const { client, sleep } = makeClient(f, { authCircuitStore: store });
+    const replacement = shared
+      ? makeClient(newFetch(), { authCircuitStore: store, tokenSecret: 'replacement' }).client
+      : client;
+    sleep.mockImplementationOnce(() => {
+      replacement.resetAuthCircuit();
+      expect(client.authCircuitOpen).toBe(false);
+      return Promise.resolve();
+    });
+    await expect(client.devices.list()).rejects.toMatchObject({
+      code: 'AUTH_CIRCUIT_OPEN',
+      retryAfterMs: 0,
+    });
+    expect(sleep).toHaveBeenCalledOnce();
+    expect(f).toHaveBeenCalledOnce();
+    expect(store?.get(key())?.inFlight ?? 0).toBe(0);
+  });
+
+  it('refuses the first send if body serialization resets the generation', async () => {
+    const f = newFetch();
+    const { client } = makeClient(f);
+    const body = {
+      InstanceId: 'i',
+      Title: 'test',
+      toJSON(): object {
+        client.resetAuthCircuit();
+        return {};
+      },
+    };
+    await expect(client.notifications.notify(body)).rejects.toThrow(/reset before sending/);
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  it('preserves success and the original error when a custom release throws', async () => {
+    const store = createAuthCircuitStore();
+    const release = vi.fn((id: string, generation: number): void => {
+      store.release(id, generation);
+      throw new Error('release failed');
+    });
+    const f = newFetch().mockResolvedValueOnce(ok([])).mockResolvedValueOnce(res(403, { Message: 'denied' }));
+    const { client } = makeClient(f, { authCircuitStore: { ...store, release } });
+    await expect(client.devices.list()).resolves.toEqual([]);
+    await expect(client.devices.list()).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN', detail: 'denied' });
+    expect(release).toHaveBeenCalledTimes(2);
   });
 
   it('honors a custom threshold', async () => {
@@ -197,6 +251,20 @@ describe('auth circuit breaker', () => {
       };
     };
 
+    it('still releases the reservation when probe cleanup throws', async () => {
+      const store = createAuthCircuitStore();
+      const { f, client, advance } = await setup({ authCircuitStore: store });
+      advance(COOLDOWN + 1);
+      const response = res(500);
+      vi.spyOn(response, 'text').mockImplementation(() => {
+        vi.spyOn(store, 'get').mockImplementationOnce(() => { throw new Error('cleanup failed'); });
+        return Promise.resolve('upstream failure');
+      });
+      f.mockResolvedValueOnce(response);
+      await expect(client.devices.list()).rejects.toMatchObject({ status: 500, detail: 'upstream failure' });
+      expect(store.get(key())?.inFlight).toBe(0);
+    });
+
     it('refuses a half-open probe when the store rejects its claim', async () => {
       const { f, client, advance } = await setup({ authCircuitStore: refuseProbeWrite(1), timeoutMs: 1000 });
       advance(COOLDOWN + 1);
@@ -240,13 +308,13 @@ describe('auth circuit breaker', () => {
       expect(recovery).toHaveBeenCalledOnce();
     });
 
-    it('rechecks admission when a reset takes ownership away during the refused write', async () => {
+    it('blocks the retry when reset takes ownership away during refused renewal', async () => {
       const store = refuseProbeWrite(2, () => client.resetAuthCircuit());
       const { f, client, advance } = await setup({ authCircuitStore: store });
       advance(COOLDOWN + 1);
       f.mockClear().mockResolvedValueOnce(res(503)).mockResolvedValueOnce(ok([]));
-      await expect(client.devices.list()).resolves.toEqual([]);
-      expect(f).toHaveBeenCalledTimes(2);
+      await expect(client.devices.list()).rejects.toThrow(/reset before sending/);
+      expect(f).toHaveBeenCalledOnce();
     });
 
     const refuseRenewalBeforeCleanup = (change: () => void): AuthCircuitStore => {

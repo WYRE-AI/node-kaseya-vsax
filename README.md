@@ -51,6 +51,11 @@ Resources: `devices`, `assets`, `automation.{scripts,tasks,workflows}`, `notific
 `{ Data, Meta }` envelope. Write methods (`run`, `create`, `update`, `delete`, `move`, `publish`,
 `notify`, ...) simply call the endpoint; **the SDK does no write gating** - do that in the caller.
 
+`customFields.usage(id, params?)` and `scopes.usage(id, params?)` return one page as
+`CustomFieldUsage[]` and `ScopeUsage[]`, respectively. Both accept optional `ListParams`
+such as `{ skip: 20, top: 10, filter: "Id gt 0", orderby: "Id desc" }`.
+Webhook creation and updates require `WebhookRequest.Url`.
+
 ### Configuration
 
 | Option | Default | Notes |
@@ -77,7 +82,8 @@ Resources: `devices`, `assets`, `automation.{scripts,tasks,workflows}`, `notific
 - **Path parameters** are `encodeURIComponent`'d; empty, `.`, `..`, or values containing `/` or `\` are rejected.
 - **Secrets never surface.** Errors (message, stack, `JSON.stringify`, `util.inspect`) never contain the
   token id/secret, the Authorization header or the base64 credential. Upstream bodies on errors are
-  scrubbed and truncated to 500 characters; `path` has no query string. Credentials are held in private
+  scrubbed for literal and JSON-escaped credentials, including in keys and incomplete JSON,
+  before truncation to 500 characters. `path` has no query string. Credentials are held in private
   `#` fields, not on enumerable client state.
 - **Auth circuit breaker.** VSA X blocks source IPs that make too many failed requests (100/min, 2000/hr).
   After `authFailureThreshold` (2) consecutive **401** responses the client throws
@@ -106,13 +112,18 @@ Resources: `devices`, `assets`, `automation.{scripts,tasks,workflows}`, `notific
   protected, new keys fail with `KaseyaVsaxAuthCircuitOpenError` before fetch. Explicit `reclaim(now)`
   can clean up idle and stale untripped state but always preserves tripped circuits.
 - **Credential rotation.** Stop clients using the retired secret from starting new calls, then call
-  `resetAuthCircuit()` on the replacement. The built-in store tracks in-flight calls and ignores their
+  `resetAuthCircuit()` on the replacement sharing the same store and token ID. Each send checks
+  the generation, including on clients with a local circuit. Pending attempts and retries from an
+  earlier generation reject with `KaseyaVsaxAuthCircuitOpenError` even when the circuit is closed
+  (`retryAfterMs` is then zero). Reset cannot cancel an attempt already sent.
+  The built-in store tracks in-flight calls and ignores their
   pre-reset 401 and 2xx responses until those calls settle, even if clients have different retry policies.
   If the store cannot save the new generation, `resetAuthCircuit()` throws and the generation stays unchanged.
   Custom shared stores must implement synchronous `acquire` and `release` and persist every state field,
   including `inFlight` and `preResetInFlight`. Legacy generations without `preResetInFlight` remain
   protected until `retainUntil`, even across resets and new calls. Without a deadline, these generations
-  occupy a store slot indefinitely. Failed verdict or probe writes leave the original request outcome intact.
+  occupy a store slot indefinitely. The client ignores cleanup exceptions to preserve the request
+  outcome. A store that fails to release reservations can run out of capacity.
 - **Error `detail`.** Every `KaseyaVsaxError` built from an upstream response exposes `detail`: the scrubbed,
   truncated upstream text without the `Bad request (400):` style prefix that `message` carries.
 - **Bounded retries.** 429 is retried for all methods; 502/503/504 only for idempotent ones. No retries on other 4xx or 500 and none on timeouts/network errors.
@@ -124,10 +135,13 @@ Resources: `devices`, `assets`, `automation.{scripts,tasks,workflows}`, `notific
 when `Meta.TotalCount` is reached (if present) or a page is shorter than the largest page seen (servers
 may cap `$top`, so a page shorter than the requested `top` does not end iteration). When the server returns `Meta.NextQueryLink` (TotalCount > 5000) it is followed **only** if
 it is an `https` URL on exactly the configured host (no userinfo, no port) under `/api/v3/`; otherwise
-`KaseyaVsaxPaginationError`. Repeated links, empty pages that still offer a link, and more than `maxPages`
+`KaseyaVsaxPaginationError`. Repeated links (ignoring fragments), empty pages that still offer a link, and more than `maxPages`
 pages also raise `KaseyaVsaxPaginationError`.
 
 ## Errors
+
+If reading a response body fails, network and timeout errors retain the HTTP status.
+Responses with status 401 or 403 still raise authentication or permission errors.
 
 All extend `KaseyaVsaxError` (`status?`, `code`, `method`, `path`, `body`):
 `ConfigError`, `AuthenticationError` (401), `ForbiddenError` (403), `NotFoundError` (404),
