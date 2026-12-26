@@ -14,6 +14,8 @@ import { createHash } from 'node:crypto';
 import { assertClean, makeClient, newFetch, ok, res, TOKEN_ID, TOKEN_SECRET, type FetchMock } from '../helpers.js';
 
 describe('auth circuit breaker', () => {
+  const key = (): string => 'acme.vsax.net:' + createHash('sha256').update(TOKEN_ID).digest('hex');
+
   it('trips after 2 consecutive 401s and blocks further calls without fetching', async () => {
     const f = newFetch().mockImplementation(() => Promise.resolve(res(401, { Message: 'bad token' })));
     const { client, sleep } = makeClient(f);
@@ -130,29 +132,32 @@ describe('auth circuit breaker', () => {
     const COOLDOWN = 300_000;
     const setup = async (
       overrides: Partial<KaseyaVsaxConfig> = {},
-    ): Promise<{ f: FetchMock; client: KaseyaVsaxClient; advance: (ms: number) => void }> => {
+    ): Promise<{ f: FetchMock; client: KaseyaVsaxClient; now: () => number; advance: (ms: number) => void }> => {
       let now = 1_000_000;
       const f = newFetch().mockImplementation(() => Promise.resolve(res(401)));
       const { client } = makeClient(f, { now: () => now, authCooldownMs: COOLDOWN, ...overrides });
       await client.devices.list().catch(() => undefined);
       await client.devices.list().catch(() => undefined);
       expect(f).toHaveBeenCalledTimes(2);
-      return { f, client, advance: (ms: number): void => void (now += ms) };
+      return { f, client, now: () => now, advance: (ms: number): void => void (now += ms) };
     };
 
-    const storeWithProbeLimit = (allowedWrites: number): AuthCircuitStore => {
+    const refuseProbeWrite = (writeNumber: number, onRefusal?: () => void): AuthCircuitStore => {
       const store = createAuthCircuitStore();
       return {
         ...store,
         set(key, state): void {
-          if (state.probeToken !== undefined && allowedWrites-- <= 0) throw new Error('probe write refused');
+          if (state.probeToken !== undefined && --writeNumber === 0) {
+            onRefusal?.();
+            throw new Error('probe write refused');
+          }
           store.set(key, state);
         },
       };
     };
 
     it('refuses a half-open probe when the store rejects its claim', async () => {
-      const { f, client, advance } = await setup({ authCircuitStore: storeWithProbeLimit(0), timeoutMs: 1000 });
+      const { f, client, advance } = await setup({ authCircuitStore: refuseProbeWrite(1), timeoutMs: 1000 });
       advance(COOLDOWN + 1);
       f.mockClear();
       const call = client.devices.list();
@@ -161,23 +166,74 @@ describe('auth circuit breaker', () => {
       expect(f).not.toHaveBeenCalled();
     });
 
-    it.each([500, 2100])('refuses a retry after failed renewal and %i ms of backoff', async (elapsed) => {
-      const store = storeWithProbeLimit(1);
-      const write = vi.spyOn(store, 'set');
-      const sleep = vi.fn(() => {
-        advance(elapsed);
+    it.each([
+      { write: 2, elapsed: 500, remaining: 1500 },
+      { write: 2, elapsed: 2100, remaining: 2000 },
+      { write: 3, elapsed: 500, remaining: 2000 },
+    ])('releases the probe when write $write fails after $elapsed ms', async ({ write, elapsed, remaining }) => {
+      const store = refuseProbeWrite(write);
+      const sleep = vi.fn((ms: number) => {
+        advance(ms);
         return Promise.resolve();
       });
-      const { f, client, advance } = await setup({ authCircuitStore: store, timeoutMs: 1000, sleep });
+      const { f, client, advance, now } = await setup({ authCircuitStore: store, timeoutMs: 1000, sleep });
       advance(COOLDOWN + 1);
-      write.mockClear();
-      f.mockClear().mockResolvedValueOnce(res(503)).mockResolvedValueOnce(ok([]));
+      f.mockClear().mockImplementationOnce(() => {
+        advance(elapsed);
+        return Promise.resolve(res(503));
+      });
 
-      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
-      expect(sleep).toHaveBeenCalledOnce();
-      // After expiry, admission must attempt a fresh claim in addition to the claim and renewal.
-      expect(write).toHaveBeenCalledTimes(elapsed > 2000 ? 3 : 2);
+      const call = client.devices.list();
+      await expect(call).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      await expect(call).rejects.toMatchObject({ retryAfterMs: remaining });
+      expect(sleep).toHaveBeenCalledTimes(write === 2 ? 0 : 1);
       expect(f).toHaveBeenCalledOnce();
+      const state = store.get(key());
+      expect(state?.trippedAt).toBeDefined();
+      expect(state).not.toHaveProperty('probeUntil');
+      expect(state).not.toHaveProperty('probeToken');
+
+      const recovery = newFetch().mockResolvedValueOnce(ok([]));
+      const other = makeClient(recovery, { authCircuitStore: store, now });
+      await expect(other.client.devices.list()).resolves.toEqual([]);
+      expect(recovery).toHaveBeenCalledOnce();
+    });
+
+    it('rechecks admission when a reset takes ownership away during the refused write', async () => {
+      const store = refuseProbeWrite(2, () => client.resetAuthCircuit());
+      const { f, client, advance } = await setup({ authCircuitStore: store });
+      advance(COOLDOWN + 1);
+      f.mockClear().mockResolvedValueOnce(res(503)).mockResolvedValueOnce(ok([]));
+      await expect(client.devices.list()).resolves.toEqual([]);
+      expect(f).toHaveBeenCalledTimes(2);
+    });
+
+    it('leaves a replacement probe intact when ownership changes before cleanup', async () => {
+      const store = refuseProbeWrite(2, () => {
+        queueMicrotask(() => {
+          const state = store.get(key())!;
+          store.set(key(), { ...state, probeToken: 'replacement', probeUntil: 2_000_000 });
+        });
+      });
+      const { f, client, advance } = await setup({ authCircuitStore: store });
+      advance(COOLDOWN + 1);
+      f.mockClear().mockResolvedValueOnce(res(503));
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f).toHaveBeenCalledOnce();
+      expect(store.get(key())).toMatchObject({ probeToken: 'replacement', probeUntil: 2_000_000 });
+    });
+
+    it('preserves a reset fence installed after refused renewal and before cleanup', async () => {
+      const store = refuseProbeWrite(2, () => queueMicrotask(() => client.resetAuthCircuit()));
+      const { f, client, advance } = await setup({ authCircuitStore: store });
+      advance(COOLDOWN + 1);
+      // Another outstanding call keeps the fence live after this probe settles.
+      expect(store.acquire(key())).toBe(true);
+      f.mockClear().mockResolvedValueOnce(res(503));
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f).toHaveBeenCalledOnce();
+      expect(store.get(key())).toMatchObject({ generation: 1, failures: 0, preResetInFlight: 1 });
+      store.release(key(), 0);
     });
 
     it('admits only one of two concurrent calls after the cooldown', async () => {
@@ -702,7 +758,6 @@ describe('auth circuit breaker', () => {
   });
 
   describe('reset fence survives reclamation (security C2)', () => {
-    const key = (): string => 'acme.vsax.net:' + createHash('sha256').update(TOKEN_ID).digest('hex');
     function deferred(): { promise: Promise<Response>; resolve: (r: Response) => void } {
       let resolve: (r: Response) => void = () => undefined;
       const promise = new Promise<Response>((r): void => void (resolve = r));

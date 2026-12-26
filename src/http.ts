@@ -233,7 +233,7 @@ export class HttpClient {
       }
       return true;
     } catch (error) {
-      // Reset propagates errors. Failed claims and renewals deny ownership, while verdicts and release are best-effort.
+      // Reset propagates errors. Failed claims and renewals block sending, while verdicts and release are best-effort.
       if (required) throw error;
       return false;
     }
@@ -274,13 +274,18 @@ export class HttpClient {
 
   /**
    * Extend a held probe lease (by `extraMs` plus one request timeout) so retry backoff cannot let a second probe in.
-   * Returns false (ownership lost) if the token no longer matches or the store refuses the renewal.
+   * Return false only on ownership loss. A refused renewal stops retries but retains our token for cleanup.
    */
   #renewProbe(probe: ProbeState, extraMs = 0): boolean {
     const state = this.#getCircuit();
     if (!this.#ownsProbe(state, probe)) return false;
     const renewed = this.#cfg.now() + extraMs + this.#cfg.timeoutMs + PROBE_LEASE_MARGIN_MS;
-    return this.#setCircuit({ ...state, probeUntil: renewed });
+    if (this.#setCircuit({ ...state, probeUntil: renewed })) return true;
+
+    const current = this.#getCircuit();
+    if (!this.#ownsProbe(current, probe)) return false;
+    const remaining = (current.probeUntil ?? 0) - this.#cfg.now();
+    throw new KaseyaVsaxAuthCircuitOpenError(remaining > 0 ? remaining : this.#cfg.timeoutMs + PROBE_LEASE_MARGIN_MS);
   }
 
   /** True only if the stored probe token is the one this call was issued (tokens are unique per probe and generation). */
