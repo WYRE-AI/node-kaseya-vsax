@@ -91,12 +91,17 @@ Resources: `devices`, `assets`, `automation.{scripts,tasks,workflows}`, `notific
   backoff), so a crashed probe cannot wedge the circuit.
 - **Shared circuits.** Pass the same `authCircuitStore` from `createAuthCircuitStore()` to clients using the same
   host and token ID. The key contains the host and a hash of the token ID. The first 401 pins the threshold
-  and cooldown until the circuit closes. Only a 2xx from the current probe can close a tripped circuit.
+  and cooldown until the circuit closes. Only a 2xx from the current probe counts as a successful recovery.
   Each logical call reserves capacity before sending and holds it through retries. Reservations count toward
-  the 10,000-key limit. The store reclaims idle entries, stale untripped failures and inactive reset markers
-  only under capacity pressure or on explicit `reclaim(now)`. It never reclaims tripped circuits, even after
-  cooldown. If all slots remain protected, new keys fail with `KaseyaVsaxAuthCircuitOpenError` before fetch.
-  Existing keys can still recover through a successful probe or a reset.
+  the 10,000-key limit. With spare capacity, admitting a key reclaims nothing. A circuit whose cooldown
+  has elapsed stays half-open and admits a single probe.
+- **Capacity pressure.** When a new key needs a slot in a full store, the built-in store first removes idle
+  entries, then stale untripped failures and inactive reset markers if needed. Only if still full does it
+  reclaim tripped circuits whose cooldown has elapsed and that have no live probe or in-flight calls.
+  An active reset fence stays in the store as a closed marker. This intentional exception to single-probe
+  recovery lets a store filled with bad credentials admit new keys without a restart. If all slots remain
+  protected, new keys fail with `KaseyaVsaxAuthCircuitOpenError` before fetch. Explicit `reclaim(now)`
+  can clean up idle and stale untripped state but always preserves tripped circuits.
 - **Credential rotation.** Stop clients using the retired secret from starting new calls, then call
   `resetAuthCircuit()` on the replacement. The built-in store tracks in-flight calls and ignores their
   pre-reset 401 and 2xx responses until those calls settle, even if clients have different retry policies.

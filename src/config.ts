@@ -91,7 +91,7 @@ const DEFAULT_COOLDOWN_MS = 300_000;
 /**
  * In-memory {@link AuthCircuitStore} with a hard cap of 10k entries.
  * Reservations count toward the cap. Only capacity pressure or explicit reclamation expires stale state.
- * A store full of tripped circuits refuses new keys until a successful probe or reset frees space.
+ * Only a full store admitting a new key may reclaim unoccupied half-open circuits as a last resort.
  */
 export function createAuthCircuitStore(): AuthCircuitStore {
   const map = new Map<string, AuthCircuitState>();
@@ -107,6 +107,15 @@ export function createAuthCircuitStore(): AuthCircuitStore {
     v.probeUntil === undefined &&
     !fenceActive(v);
 
+  const closedMarker = (v: AuthCircuitState): AuthCircuitState => {
+    const marker: AuthCircuitState = { failures: 0, generation: v.generation };
+    if (v.preResetInFlight !== undefined) marker.preResetInFlight = v.preResetInFlight;
+    if (v.inFlight !== undefined) marker.inFlight = v.inFlight;
+    if (v.retainUntil !== undefined) marker.retainUntil = v.retainUntil;
+    if (v.updatedAt !== undefined) marker.updatedAt = v.updatedAt;
+    return marker;
+  };
+
   const reclaim = (now: number, pressure = false): void => {
     for (const [key, v] of map) {
       if ((v.inFlight ?? 0) > 0 || v.trippedAt !== undefined || (v.probeUntil !== undefined && v.probeUntil > now)) continue;
@@ -114,12 +123,22 @@ export function createAuthCircuitStore(): AuthCircuitStore {
       if (!fenceActive(v, now)) {
         map.delete(key);
       } else if (!pressure && (v.failures || v.probeUntil !== undefined)) {
-        // Under pressure, changing a protected key cannot free space and a refused write must be atomic.
-        // A time-based fence can outlive an untripped failure.
-        const marker: AuthCircuitState = { failures: 0, generation: v.generation };
-        if (v.retainUntil !== undefined) marker.retainUntil = v.retainUntil;
-        if (v.updatedAt !== undefined) marker.updatedAt = v.updatedAt;
-        map.set(key, marker);
+        // Clearing a fenced untripped failure cannot free a slot.
+        map.set(key, closedMarker(v));
+      }
+    }
+  };
+  // Keep explicit reclamation separate so it never disrupts single-probe recovery.
+  const reclaimHalfOpen = (now: number): void => {
+    for (const [key, v] of map) {
+      if (v.trippedAt === undefined || (v.inFlight ?? 0) !== 0) continue;
+      if (now < v.trippedAt + (v.cooldownMs ?? DEFAULT_COOLDOWN_MS)) continue;
+      if (v.probeUntil !== undefined && v.probeUntil > now) continue;
+      if (fenceActive(v, now)) {
+        map.set(key, closedMarker(v));
+      } else {
+        map.delete(key);
+        return; // One free slot ends the pressure. Keep other half-open circuits intact.
       }
     }
   };
@@ -128,7 +147,10 @@ export function createAuthCircuitStore(): AuthCircuitStore {
     for (const [k, v] of map) {
       if (idle(v)) map.delete(k);
     }
-    if (map.size >= AUTH_CIRCUIT_STORE_MAX_ENTRIES && now !== undefined) reclaim(now, true);
+    if (map.size >= AUTH_CIRCUIT_STORE_MAX_ENTRIES && now !== undefined) {
+      reclaim(now, true);
+      if (map.size >= AUTH_CIRCUIT_STORE_MAX_ENTRIES) reclaimHalfOpen(now);
+    }
     return map.size < AUTH_CIRCUIT_STORE_MAX_ENTRIES;
   };
   return {

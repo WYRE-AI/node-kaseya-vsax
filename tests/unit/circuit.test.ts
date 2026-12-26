@@ -432,7 +432,7 @@ describe('auth circuit breaker', () => {
       await expect(client.devices.list()).resolves.toEqual([]);
     });
 
-    it('the in-memory store never evicts an open circuit, recorded failures or a generation marker', () => {
+    it('idle pruning preserves circuits, recorded failures and generation markers', () => {
       const store = createAuthCircuitStore();
       store.set('open', { failures: 2, trippedAt: 5 });
       store.set('counting', { failures: 1 });
@@ -583,6 +583,44 @@ describe('auth circuit breaker', () => {
       await expect(client.devices.list()).resolves.toEqual([]);
     });
 
+    it('admits a new credential at the cooldown boundary after bad credentials fill the store', async () => {
+      let now = 1_000_000;
+      const store = createAuthCircuitStore();
+      fill(store, { failures: 2, trippedAt: now, cooldownMs: 1234 });
+      const f = newFetch().mockResolvedValue(ok([]));
+      const { client } = makeClient(f, { authCircuitStore: store, now: () => now });
+      now += 1233;
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f).not.toHaveBeenCalled();
+      now++;
+      store.reclaim?.(now);
+      expect(store.get('stale0')?.trippedAt).toBe(1_000_000);
+      await expect(client.devices.list()).resolves.toEqual([]);
+      expect(f).toHaveBeenCalledOnce();
+      expect(store.get('stale9999')?.trippedAt).toBe(1_000_000);
+    });
+
+    it('uses idle slots before stale failures and stale failures before half-open circuits', () => {
+      const store = createAuthCircuitStore();
+      fill(store, { failures: 2, trippedAt: 0 });
+      store.set('stale1', { failures: 1, updatedAt: 0 });
+      store.set('stale2', { failures: 0 });
+      expect(store.acquire('first', 300_000)).toBe(true);
+      expect(store.get('stale1')).toBeDefined();
+      expect(store.acquire('second', 300_000)).toBe(true);
+      expect(store.get('stale1')).toBeUndefined();
+      expect(store.get('stale0')?.trippedAt).toBe(0);
+    });
+
+    it('protects in-flight calls even after cooldown and probe expiry', () => {
+      const store = createAuthCircuitStore();
+      fill(store, { failures: 2, trippedAt: 0, probeUntil: 300_000, inFlight: 1 });
+      expect(store.acquire('new', 300_000)).toBe(false);
+      expect(store.get('stale0')?.inFlight).toBe(1);
+      store.release('stale0', 0);
+      expect(store.acquire('new', 300_000)).toBe(true);
+    });
+
     it('active cooldowns are not reclaimed', async () => {
       let now = 1_000_000;
       const store = createAuthCircuitStore();
@@ -601,6 +639,7 @@ describe('auth circuit breaker', () => {
       const now = 1_000_000;
       const store = createAuthCircuitStore();
       fill(store, { failures: 1, trippedAt: now, probeUntil: now + 400_000, probeToken: 'probe', cooldownMs: 300_000 });
+      expect(store.acquire('new', now + 350_000)).toBe(false);
       store.reclaim?.(now + 350_000); // cooldown over, probe lease still live
       expect(store.get('stale0')?.probeToken).toBe('probe');
       store.reclaim?.(now + 400_001); // probe lease expired too
@@ -748,13 +787,33 @@ describe('auth circuit breaker', () => {
       expect(store.get(key())).toBeUndefined();
     });
 
+    it('keeps a counted fence when pressure clears an elapsed trip before a late 401', async () => {
+      const store = createAuthCircuitStore();
+      const late = deferred();
+      const { client } = makeClient(newFetch().mockReturnValue(late.promise), { authCircuitStore: store, now: () => 0 });
+      const pending = client.devices.list();
+      await tick();
+      client.resetAuthCircuit();
+      // Seed a counted fence independently of the reservation total to exercise the marker path.
+      const marker = { failures: 0, generation: 1, preResetInFlight: 1, inFlight: 0, updatedAt: 0, retainUntil: 10 };
+      store.set(key(), { ...marker, failures: 2, trippedAt: 0, probeUntil: 100, probeToken: 'expired' });
+      for (let i = 0; i < 9_999; i++) store.set(String(i), { failures: 2, trippedAt: 0 });
+      expect(store.acquire('new', 300_000)).toBe(true);
+      expect(store.get(key())).toStrictEqual(marker);
+      late.resolve(res(401));
+      await expect(pending).rejects.toBeInstanceOf(KaseyaVsaxAuthenticationError);
+      expect(store.get(key())).toStrictEqual(marker);
+    });
+
     it('leaves stale failures and half-open circuits alone when another key has room', async () => {
       const store = createAuthCircuitStore();
       const shared = { authCircuitStore: store, now: (): number => 500_000 };
+      store.set('idle', { failures: 0 });
       store.set('stale', { failures: 1, updatedAt: 0 });
       store.set(key(), { failures: 2, trippedAt: 0 });
       const other = makeClient(newFetch().mockResolvedValue(ok([])), { ...shared, tokenId: 'other' });
       await other.client.devices.list();
+      expect(store.get('idle')).toBeDefined();
       expect(store.get('stale')).toBeDefined();
       const probe = deferred();
       const f = newFetch().mockReturnValue(probe.promise);
@@ -775,17 +834,17 @@ describe('auth circuit breaker', () => {
       const pending = client.devices.list();
       await tick();
       for (let i = 0; i < 9_999; i++) store.set(String(i), { failures: 2, trippedAt: 0 });
-      expect(store.acquire('overflow')).toBe(false);
+      expect(store.acquire('overflow', 0)).toBe(false);
       late.resolve(res(401));
       await expect(pending).rejects.toBeInstanceOf(KaseyaVsaxAuthenticationError);
       expect(store.get(key())).toMatchObject({ failures: 1, inFlight: 0 });
     });
 
-    it('throws on reset when half-open circuits fill the store and leaves them intact', () => {
+    it('throws on reset when circuits in cooldown fill the store and leaves them intact', () => {
       const store = createAuthCircuitStore();
       const state = { failures: 2, trippedAt: 0 };
       for (let i = 0; i < 10_000; i++) store.set(String(i), state);
-      const { client } = makeClient(newFetch(), { authCircuitStore: store, now: () => 500_000 });
+      const { client } = makeClient(newFetch(), { authCircuitStore: store, now: () => 299_999 });
       expect(() => client.resetAuthCircuit()).toThrow(/full/);
       expect(store.get(key())).toBeUndefined();
       expect(store.get('0')).toEqual(state);
