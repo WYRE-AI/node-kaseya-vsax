@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   KaseyaVsaxAuthCircuitOpenError,
   KaseyaVsaxClient,
+  KaseyaVsaxConfigError,
   KaseyaVsaxError,
   KaseyaVsaxRedirectError,
   KaseyaVsaxTimeoutError,
@@ -112,6 +113,7 @@ describe('secret scrubbing', () => {
       new KaseyaVsaxClient(bad);
       expect.unreachable();
     } catch (e) {
+      expect(e).toBeInstanceOf(KaseyaVsaxConfigError);
       assertClean(e);
     }
   });

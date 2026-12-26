@@ -54,6 +54,12 @@ export class PaginatedIterable<T> implements AsyncIterable<T> {
     this.#extra = extra;
   }
 
+  /**
+   * Yield every record, paging with `$top`/`$skip` and following validated `NextQueryLink` values.
+   * Stops on an empty page, when `Meta.TotalCount` is reached, on a short page, or at the end of a link chain.
+   * Throws `KaseyaVsaxPaginationError` on invalid `top`, a page whose `Data` is not an array, malformed or
+   * repeated links, empty pages that still offer a link, or when the page cap is exceeded.
+   */
   async *[Symbol.asyncIterator](): AsyncIterator<T> {
     const top = this.#params.top ?? DEFAULT_PAGE_SIZE;
     if (!Number.isInteger(top) || top < 1) {
@@ -78,7 +84,11 @@ export class PaginatedIterable<T> implements AsyncIterable<T> {
           : await this.#http.requestEnvelope<T[]>('GET', this.#path, {
               query: buildListQuery({ ...this.#params, top, skip }, this.#extra),
             });
-      const items = Array.isArray(env.Data) ? env.Data : [];
+      if (!Array.isArray(env.Data)) {
+        // A non-list page is not an empty page: ending here would report a partial inventory as complete.
+        throw new KaseyaVsaxPaginationError('List response Data is not an array', { path: this.#path });
+      }
+      const items = env.Data;
       for (const item of items) yield item;
 
       const link = env.Meta.NextQueryLink;

@@ -42,12 +42,15 @@ export class ScriptsResource extends BaseResource {
     });
   }
 
+  /** Script execution history for a device. */
   readonly executions = {
+    /** List executions of a script on a device (single page). */
     list: async (scriptId: string, deviceId: string, params?: ListParams): Promise<ScriptExecution[]> =>
       this.getList<ScriptExecution>(
         `/automation/scripts/${pathParam(scriptId, 'scriptId')}/device/${pathParam(deviceId, 'deviceId')}/executions`,
         params,
       ),
+    /** Get one execution of a script on a device. */
     get: async (scriptId: string, deviceId: string, executionId: string | number): Promise<ScriptExecution> =>
       this.http.request<ScriptExecution>(
         'GET',
@@ -149,11 +152,15 @@ export class WorkflowsResource extends BaseResource {
     return this.http.request<RunResult>('POST', '/automation/workflows/executions/cancel', { body });
   }
 
+  /** Workflow execution history. */
   readonly executions = {
+    /** List workflow executions (single page). */
     list: async (params?: ListParams): Promise<WorkflowExecution[]> =>
       this.getList<WorkflowExecution>('/automation/workflows/executions', params),
+    /** Iterate over all workflow executions across pages. */
     listAll: (params?: ListParams): PaginatedIterable<WorkflowExecution> =>
       this.iterate<WorkflowExecution>('/automation/workflows/executions', params),
+    /** Get one workflow execution. */
     get: async (executionId: number | string): Promise<WorkflowExecution> =>
       this.http.request<WorkflowExecution>(
         'GET',

@@ -1,16 +1,17 @@
 import type { CustomFieldContextType, JsonObject, Loose } from './common.js';
 
+/** Custom field definition. */
 export interface CustomField {
   Id: number;
   Name?: string;
   Description?: string;
   Type?: Loose<'Text' | 'Number' | 'Date' | 'Boolean'>;
   DefaultValue?: string;
-  GlobalValue?: string;
+  GlobalValue?: string | null;
   IsReadOnly?: boolean;
   /** Plural `Contexts` matches the live API response. */
   Contexts?: string[];
-  ExpirationDate?: string;
+  ExpirationDate?: string | null;
   CreatedAt?: string;
 }
 
@@ -24,6 +25,7 @@ export interface AssignedCustomField {
   Type?: string;
 }
 
+/** Request body for assigning a custom field. */
 export interface AssignCustomFieldRequest {
   ContextType: CustomFieldContextType;
   ContextItemId: string;
@@ -32,20 +34,25 @@ export interface AssignCustomFieldRequest {
   Value?: string;
 }
 
+/** Request body for unassigning a custom field. */
 export interface UnassignCustomFieldRequest {
   ContextType: CustomFieldContextType;
   ContextItemId: string;
 }
 
+/** Usage information for a custom field. */
 export type CustomFieldUsage = JsonObject;
 
+/** Scope definition. */
 export interface Scope {
   Id: number;
   Name?: string;
   [key: string]: unknown;
 }
+/** Usage information for a scope. */
 export type ScopeUsage = JsonObject;
 
+/** Patch management policy. */
 export type PatchManagementPolicy = {
   Id?: number;
   Name?: string;
@@ -55,13 +62,16 @@ export type PatchManagementPolicy = {
   SoftwareRules?: JsonObject[];
 };
 
+/** Global patch management rules. */
 export interface PatchManagementGlobalRules {
   OsRules?: JsonObject[];
   SoftwareRules?: JsonObject[];
 }
 
+/** Endpoint protection policy. */
 export type EndpointProtectionPolicy = JsonObject;
 
+/** Environment and license information for the tenant. */
 export interface EnvironmentInfo {
   ProductVersion?: string;
   CustomerId?: string;
@@ -71,9 +81,10 @@ export interface EnvironmentInfo {
   License?: JsonObject;
 }
 
+/** Audit log entry. */
 export interface AuditLogEntry {
   ActionId?: number;
-  AssociatedAccountUsername?: string;
+  AssociatedAccountUsername?: string | null;
   AuditLogRecordId: number;
   AuditLogRecordDateTime?: string;
   CategoryId?: number;
@@ -82,7 +93,7 @@ export interface AuditLogEntry {
   DeviceName?: string;
   EventDescription?: string;
   EventTypeId?: number;
-  ExtraInformation?: string;
+  ExtraInformation?: string | null;
   RequestIpAddress?: string;
   RequestSource?: string;
   User?: string;
@@ -90,6 +101,7 @@ export interface AuditLogEntry {
   UserAgentDeviceId?: string;
 }
 
+/** Rate-limit counters for one rule. */
 export interface RateLimitStats {
   Limit: number;
   Remaining: number;
@@ -98,11 +110,13 @@ export interface RateLimitStats {
   RetryInSeconds?: number;
 }
 
+/** Rate limits for one endpoint. */
 export interface EndpointRateLimits {
   EndpointName: string;
   Rules: RateLimitStats[];
 }
 
+/** Rate-limit overview. */
 export interface RateLimits {
   FailedRequestRateLimits?: RateLimitStats[];
   EndpointRateLimits?: EndpointRateLimits[];

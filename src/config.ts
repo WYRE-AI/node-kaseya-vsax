@@ -27,11 +27,24 @@ export interface AuthCircuitState {
    * other callers are rejected; once it passes (e.g. the prober crashed) a new probe may be claimed.
    */
   probeUntil?: number;
+  /**
+   * Credential generation. `resetAuthCircuit()` increments it; verdicts from requests admitted under an
+   * older generation are ignored. Shared stores must persist this field.
+   */
+  generation?: number;
+  /**
+   * Failure threshold pinned for a shared key by the first recorded 401, so clients sharing the key use
+   * one policy. Cleared when the circuit closes. Shared stores must persist this field.
+   */
+  failureThreshold?: number;
+  /** Cooldown (ms) pinned for a shared key together with `failureThreshold`. Shared stores must persist this field. */
+  cooldownMs?: number;
 }
 
 /**
  * Storage for auth circuit breaker state, shareable across client instances. Keys are
  * `${host}:${sha256hex(tokenId)}`; they never contain the token id or secret.
+ * Implementations must store and return every field of {@link AuthCircuitState} unchanged.
  */
 export interface AuthCircuitStore {
   /** Read the state for a key. */

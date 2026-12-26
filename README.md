@@ -68,7 +68,7 @@ Resources: `devices`, `assets`, `automation.{scripts,tasks,workflows}`, `notific
 
 ## Security behaviors
 
-- **Host allow-list.** Credentials are only sent to `<one-label>.vsax.net` over HTTPS:443. Rejected:
+- **Host allow-list.** By default, credentials are only sent to `<one-label>.vsax.net` over HTTPS:443. With a custom `allowedHostSuffix`, credentials are only sent to `<one-label><suffix>` over HTTPS:443. Rejected:
   `http:` and other schemes, userinfo, non-443 ports, IP literals, trailing dots, empty labels,
   multi-label or bare-suffix hosts (`a.b.vsax.net`, `vsax.net`, `vsax.net.evil.com`), non-API paths,
   query strings and fragments. See `validateVsaxHost` / `normalizeServerUrl`.
@@ -90,7 +90,10 @@ Resources: `devices`, `assets`, `automation.{scripts,tasks,workflows}`, `notific
   probe so the next caller can probe. The probe is leased for `timeoutMs` plus a 1s margin (renewed to cover any retry
   backoff), so a crashed probe cannot wedge the circuit. Pass a shared `authCircuitStore`
   (`createAuthCircuitStore()`, bounded to 10k entries) so several client instances using the same
-  host + token id share one breaker; keys contain only a hash of the token id.
+  host + token id share one breaker; keys contain only a hash of the token id. A 2xx closes a tripped circuit only if it is the current half-open probe; a late 2xx from a request admitted before the trip does not.
+  `resetAuthCircuit()` also starts a new credential generation, so 401/2xx responses from requests admitted before the reset are ignored.
+  After rotating a token secret, stop the retired client, wait for its in-flight requests to finish, then call `resetAuthCircuit()` on the replacement.
+  Clients sharing a store use the threshold and cooldown pinned by the first 401 recorded for that key until the circuit closes; custom stores must persist every state field.
 - **Error `detail`.** Every `KaseyaVsaxError` built from an upstream response exposes `detail`: the scrubbed,
   truncated upstream text without the `Bad request (400):` style prefix that `message` carries.
 - **Bounded retries.** 429 is retried for all methods; 502/503/504 only for idempotent ones. No retries on other 4xx or 500 and none on timeouts/network errors.

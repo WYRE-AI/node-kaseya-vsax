@@ -42,19 +42,33 @@ export class KaseyaVsaxClient {
   // config is deliberately not retained on the client.
   readonly #http: HttpClient;
 
+  /** Devices (`/devices`). */
   readonly devices: DevicesResource;
+  /** Assets (`/assets`). */
   readonly assets: AssetsResource;
+  /** Automation: scripts, tasks and workflows (`/automation`). */
   readonly automation: AutomationResource;
+  /** Notifications and notification webhooks (`/notifications`). */
   readonly notifications: NotificationsResource;
+  /** Organizations (`/organizations`). */
   readonly organizations: OrganizationsResource;
+  /** Sites (`/sites`). */
   readonly sites: SitesResource;
+  /** Groups (`/groups`). */
   readonly groups: GroupsResource;
+  /** Custom fields (`/customfields`). */
   readonly customFields: CustomFieldsResource;
+  /** Scopes (`/scopes`). */
   readonly scopes: ScopesResource;
+  /** Patch management policies (`/patchmanagement`). */
   readonly patchManagement: PatchManagementResource;
+  /** Endpoint protection policies (`/endpointprotection`). */
   readonly endpointProtection: EndpointProtectionResource;
+  /** Environment information (`/environment`). */
   readonly environment: EnvironmentResource;
+  /** Audit logs (`/auditlogs`). */
   readonly auditLogs: AuditLogsResource;
+  /** Rate limits (`/ratelimits`). */
   readonly rateLimits: RateLimitsResource;
 
   /** Create a client from the given configuration. */

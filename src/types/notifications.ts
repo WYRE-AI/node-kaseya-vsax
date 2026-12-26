@@ -20,6 +20,22 @@ export interface NotifyResult {
   NotificationId: number;
 }
 
+/**
+ * Result of creating a notification webhook. The API also returns the webhook `SecretKey`,
+ * which is used to verify the HMAC SHA-256 signature of delivered notifications.
+ */
+export interface NotificationWebhookCreated extends NotificationWebhook {
+  /** HMAC SHA-256 signing key for notifications delivered to the webhook. */
+  SecretKey?: string;
+}
+
+/** Result of regenerating a notification webhook secret key. */
+export interface NotificationWebhookSecret {
+  /** The new HMAC SHA-256 signing key. The previous key is no longer valid. */
+  SecretKey: string;
+}
+
+/** Notification webhook as returned by list and get. */
 export interface NotificationWebhook {
   Id: number;
   Name?: string;

@@ -137,8 +137,15 @@ function headerInt(headers: Headers, name: string): number | undefined {
   return raw.trim() !== '' && Number.isFinite(n) ? n : undefined;
 }
 
+/** Per-call breaker bookkeeping: the held half-open probe lease and the credential generation at admission. */
+interface ProbeState {
+  lease?: number;
+  generation?: number;
+}
+
 /** HTTP client bound to one tenant. Secrets live only in `#` fields. */
 export class HttpClient {
+  /** Validated tenant host (lowercase, no scheme or port). */
   readonly host: string;
   readonly #baseUrl: string;
   readonly #authHeader: string;
@@ -170,6 +177,7 @@ export class HttpClient {
     return this.#lastRateLimit === undefined ? undefined : { ...this.#lastRateLimit };
   }
 
+  /** Maximum pages a paginated iterator may fetch. */
   get maxPages(): number {
     return this.#cfg.maxPages;
   }
@@ -179,9 +187,14 @@ export class HttpClient {
     return this.#circuitRemainingMs() > 0;
   }
 
-  /** Close the auth circuit breaker, clearing any open state and live probe. */
+  /**
+   * Close the auth circuit breaker, clearing any open state and live probe, and start a new credential
+   * generation: 401/2xx verdicts from requests admitted before the reset are ignored, so delayed
+   * responses for a retired token secret cannot re-trip the breaker.
+   */
   resetAuthCircuit(): void {
-    this.#setCircuit({ failures: 0 });
+    const generation = (this.#getCircuit().generation ?? 0) + 1;
+    this.#setCircuit({ failures: 0, generation });
   }
 
   #getCircuit(): AuthCircuitState {
@@ -192,7 +205,8 @@ export class HttpClient {
   #setCircuit(state: AuthCircuitState): void {
     if (this.#circuitKey === undefined || this.#cfg.authCircuitStore === undefined) {
       this.#localCircuit = state;
-    } else if (state.failures === 0 && state.trippedAt === undefined) {
+    } else if (state.failures === 0 && state.trippedAt === undefined && (state.generation ?? 0) === 0) {
+      // A non-zero generation must survive the close so pre-reset responses stay fenced.
       this.#cfg.authCircuitStore.delete(this.#circuitKey);
     } else {
       this.#cfg.authCircuitStore.set(this.#circuitKey, state);
@@ -204,7 +218,7 @@ export class HttpClient {
     const state = this.#getCircuit();
     if (state.trippedAt === undefined) return 0;
     const now = this.#cfg.now();
-    const cooldown = state.trippedAt + this.#cfg.authCooldownMs - now;
+    const cooldown = state.trippedAt + (state.cooldownMs ?? this.#cfg.authCooldownMs) - now;
     if (cooldown > 0) return cooldown;
     if (state.probeUntil !== undefined && state.probeUntil > now) return state.probeUntil - now;
     return 0;
@@ -221,7 +235,8 @@ export class HttpClient {
     if (state.trippedAt === undefined) return { remaining: 0 };
     const lease = this.#cfg.now() + this.#cfg.timeoutMs + PROBE_LEASE_MARGIN_MS;
     this.#setCircuit({
-      failures: Math.max(0, this.#cfg.authFailureThreshold - 1),
+      ...this.#carry(state),
+      failures: Math.max(0, this.#threshold(state) - 1),
       trippedAt: state.trippedAt,
       probeUntil: lease,
     });
@@ -251,17 +266,63 @@ export class HttpClient {
   #releaseProbe(lease: number): void {
     const state = this.#getCircuit();
     if (state.probeUntil !== lease) return;
-    const released: AuthCircuitState = { failures: state.failures };
+    const released: AuthCircuitState = { ...this.#carry(state), failures: state.failures };
     if (state.trippedAt !== undefined) released.trippedAt = state.trippedAt;
     this.#setCircuit(released);
   }
 
+  /** Fields that must survive every state transition: credential generation and the pinned shared policy. */
+  #carry(state: AuthCircuitState): AuthCircuitState {
+    const out: AuthCircuitState = { failures: 0 };
+    if (state.generation !== undefined) out.generation = state.generation;
+    if (state.failureThreshold !== undefined) out.failureThreshold = state.failureThreshold;
+    if (state.cooldownMs !== undefined) out.cooldownMs = state.cooldownMs;
+    return out;
+  }
+
+  /**
+   * Effective failure threshold. For a shared store the first recorded failure pins the policy for the
+   * key, so clients that disagree (e.g. during a staggered config change) share one effective policy.
+   */
+  #threshold(state: AuthCircuitState): number {
+    return state.failureThreshold ?? this.#cfg.authFailureThreshold;
+  }
+
+  /** True when the request was admitted under an older credential generation (before a reset). */
+  #isStale(probe: ProbeState): boolean {
+    return (probe.generation ?? 0) !== (this.#getCircuit().generation ?? 0);
+  }
+
   /** Only 401 counts: 403 is a per-resource permission failure and must not trip the global circuit. */
-  #recordAuthFailure(): void {
-    const failures = this.#getCircuit().failures + 1;
-    this.#setCircuit(
-      failures >= this.#cfg.authFailureThreshold ? { failures, trippedAt: this.#cfg.now() } : { failures },
-    );
+  #recordAuthFailure(probe: ProbeState): void {
+    if (this.#isStale(probe)) return; // verdict belongs to a retired credential generation
+    const state = this.#getCircuit();
+    const failures = state.failures + 1;
+    const next: AuthCircuitState = { ...this.#carry(state), failures };
+    if (this.#circuitKey !== undefined) {
+      // Pin one policy per shared key (see #threshold).
+      next.failureThreshold = state.failureThreshold ?? this.#cfg.authFailureThreshold;
+      next.cooldownMs = state.cooldownMs ?? this.#cfg.authCooldownMs;
+    }
+    if (failures >= this.#threshold(state)) next.trippedAt = this.#cfg.now();
+    this.#setCircuit(next);
+  }
+
+  /**
+   * A 2xx closes the breaker only if it speaks for the current state: same credential generation, and,
+   * while the circuit is tripped (cooldown or half-open), only the request holding the current probe.
+   * A request admitted before the trip can finish late with 2xx and must not clear a newer cooldown.
+   */
+  #recordAuthSuccess(probe: ProbeState): void {
+    if (this.#isStale(probe)) return;
+    const state = this.#getCircuit();
+    if (state.trippedAt !== undefined && (probe.lease === undefined || state.probeUntil !== probe.lease)) return;
+    if (state.failures !== 0 || state.trippedAt !== undefined || state.probeUntil !== undefined) {
+      // Closing drops the pinned policy so the next trip can adopt the current configuration.
+      const closed: AuthCircuitState = { failures: 0 };
+      if (state.generation !== undefined) closed.generation = state.generation;
+      this.#setCircuit(closed);
+    }
   }
 
   /** Perform a request and return the unwrapped `Data`. */
@@ -288,7 +349,7 @@ export class HttpClient {
 
   async #execute<T>(method: string, url: string, path: string, body: unknown): Promise<Envelope<T>> {
     const base: KaseyaVsaxErrorOptions = { method, path };
-    const probe: { lease?: number } = {}; // lease is set while this call holds the half-open probe
+    const probe: ProbeState = {}; // lease is set while this call holds the half-open probe
     try {
       return await this.#attempts<T>(method, url, body, base, probe);
     } finally {
@@ -301,7 +362,7 @@ export class HttpClient {
     url: string,
     body: unknown,
     base: KaseyaVsaxErrorOptions,
-    probe: { lease?: number },
+    probe: ProbeState,
   ): Promise<Envelope<T>> {
     for (let attempt = 0; ; attempt++) {
       if (probe.lease !== undefined && !this.#renewProbe(probe.lease, probe)) probe.lease = undefined;
@@ -310,17 +371,25 @@ export class HttpClient {
         if (admission.remaining > 0) throw new KaseyaVsaxAuthCircuitOpenError(admission.remaining);
         probe.lease = admission.lease;
       }
+      // Credential generation this call was first admitted under; retries keep it so a reset mid-call
+      // still fences this call's later verdicts.
+      probe.generation ??= this.#getCircuit().generation ?? 0;
 
       const { response, text } = await this.#fetchOnce(method, url, body, base);
       this.#captureRateLimit(response.headers);
       const status = response.status;
 
       if (status >= 200 && status < 300) {
-        const state = this.#getCircuit();
-        if (state.failures !== 0 || state.trippedAt !== undefined || state.probeUntil !== undefined) {
-          this.#setCircuit({ failures: 0 });
+        let parsed: Envelope<T>;
+        try {
+          parsed = this.#parseSuccess<T>(text, base, status);
+        } catch (err) {
+          // Auth succeeded (2xx) even if the body is unusable; apply the same ownership rules.
+          this.#recordAuthSuccess(probe);
+          throw err;
         }
-        return this.#parseSuccess<T>(text, base);
+        this.#recordAuthSuccess(probe);
+        return parsed;
       }
 
       const errBase: KaseyaVsaxErrorOptions = { ...base, body: sanitizeBody(text, this.#secrets) };
@@ -329,7 +398,7 @@ export class HttpClient {
       if (detailText !== '') errBase.detail = detailText;
 
       if (status === 401) {
-        this.#recordAuthFailure();
+        this.#recordAuthFailure(probe);
         throw new KaseyaVsaxAuthenticationError(`Authentication failed (401)${detail}`, errBase);
       }
       if (status === 403) throw new KaseyaVsaxForbiddenError(`Forbidden (403)${detail}`, errBase);
@@ -417,7 +486,7 @@ export class HttpClient {
     }
   }
 
-  #parseSuccess<T>(text: string, base: KaseyaVsaxErrorOptions): Envelope<T> {
+  #parseSuccess<T>(text: string, base: KaseyaVsaxErrorOptions, status: number): Envelope<T> {
     if (text.trim() === '') return { Data: undefined as T, Meta: {} };
     let json: unknown;
     try {
@@ -425,6 +494,7 @@ export class HttpClient {
     } catch {
       throw new KaseyaVsaxServerError('Response was not valid JSON', {
         ...base,
+        status,
         body: sanitizeBody(text, this.#secrets),
       });
     }

@@ -73,6 +73,7 @@ describe('normalizeServerUrl', () => {
       normalizeServerUrl('http://id:topsecret@evil.com');
       expect.unreachable();
     } catch (e) {
+      expect(e).toBeInstanceOf(KaseyaVsaxConfigError);
       expect((e as Error).message).not.toContain('topsecret');
       expect((e as Error).message).not.toContain('evil.com');
     }
@@ -122,12 +123,14 @@ describe('credential validation', () => {
       make('a:b', 'hunter2-secret');
       expect.unreachable();
     } catch (e) {
+      expect(e).toBeInstanceOf(KaseyaVsaxConfigError);
       expect((e as Error).message).not.toContain('hunter2-secret');
     }
     try {
       make(TOKEN_ID, 'hunter2\nsecret');
       expect.unreachable();
     } catch (e) {
+      expect(e).toBeInstanceOf(KaseyaVsaxConfigError);
       expect((e as Error).message).not.toContain('hunter2');
     }
   });

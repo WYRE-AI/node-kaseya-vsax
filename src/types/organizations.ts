@@ -1,10 +1,12 @@
 import type { Loose } from './common.js';
 
+/** Team access entry on an organization. */
 export interface AccessItem {
   TeamName: string;
   AccessLevel: Loose<'ReadOnly' | 'FullAccess'>;
 }
 
+/** Organization as returned by the API. */
 export interface Organization {
   Id: number;
   Name?: string;
@@ -19,12 +21,14 @@ export interface Organization {
   Access?: AccessItem[];
 }
 
+/** Request body for creating or updating an organization. */
 export interface OrganizationRequest {
   Name: string;
   Type?: 'Internal' | 'Customer';
   Access?: AccessItem[];
 }
 
+/** Contact details of a site. */
 export interface ContactInformation {
   Phone?: string;
   Fax?: string;
@@ -37,6 +41,7 @@ export interface ContactInformation {
   Zip?: string;
 }
 
+/** Site as returned by the API. */
 export interface Site {
   Id: number;
   Name?: string;
@@ -44,21 +49,24 @@ export interface Site {
   ParentId?: number;
   ParentName?: string;
   HasCustomFields?: boolean;
-  PsaMappingId?: number;
+  PsaMappingId?: number | null;
   PsaIntegrationType?: string | null;
 }
 
+/** Request body for creating a site. */
 export interface CreateSiteRequest {
   Name: string;
   ParentId: number;
   ContactInformation?: ContactInformation;
 }
 
+/** Request body for updating a site. */
 export interface UpdateSiteRequest {
   Name: string;
   ContactInformation?: ContactInformation;
 }
 
+/** Device group as returned by the API. */
 export interface Group {
   Id: number;
   IsActive?: boolean;
@@ -67,27 +75,31 @@ export interface Group {
   ParentSiteName?: string;
   ParentOrganizationId?: number;
   ParentOrganizationName?: string;
-  Notes?: string;
+  Notes?: string | null;
   HasCustomFields?: boolean;
-  PsaMappingId?: number;
+  PsaMappingId?: number | null;
   /** Name/casing matches the live API. */
   PsaMappingType?: string | null;
   PsaIntegrationType?: string | null;
 }
 
+/** Request body for creating a group. */
 export interface CreateGroupRequest {
   Name: string;
   ParentId: number;
   Notes?: string;
 }
 
+/** Request body for updating a group. */
 export interface UpdateGroupRequest {
   Name: string;
   Notes?: string;
 }
 
+/** Agent package type available for a group. */
 export type GroupPackageType = 'windows_agent_x64' | 'windows_agent_x86';
 
+/** Downloadable agent package for a group. */
 export interface GroupPackage {
   Name: string;
   Url: string;
