@@ -217,12 +217,12 @@ export class HttpClient {
     return this.#cfg.authCircuitStore.get(this.#circuitKey);
   }
 
-  #setCircuit(state: AuthCircuitState, { required = false } = {}): void {
+  #setCircuit(state: AuthCircuitState, { required = false } = {}): boolean {
     const store = this.#cfg.authCircuitStore;
     const key = this.#circuitKey;
     if (key === undefined || store === undefined) {
       this.#localCircuit = state;
-      return;
+      return true;
     }
     try {
       // A non-zero generation must survive the close so pre-reset responses stay fenced.
@@ -231,9 +231,11 @@ export class HttpClient {
       } else {
         store.set(key, { ...state, updatedAt: this.#cfg.now() });
       }
+      return true;
     } catch (error) {
-      // Only reset requires persistence. A refused verdict or probe write must preserve the request outcome.
+      // Reset propagates errors. Failed claims and renewals deny ownership, while verdicts and release are best-effort.
       if (required) throw error;
+      return false;
     }
   }
 
@@ -249,7 +251,7 @@ export class HttpClient {
   }
 
   /**
-   * Admit a caller. After the cooldown exactly one caller claims the half-open probe (returned as `lease`);
+   * Admit a caller. After the cooldown exactly one caller claims the half-open probe (returned as `token`);
    * others are told to wait until the probe lease ends.
    */
   #admit(): { remaining: number; token?: string } {
@@ -257,28 +259,28 @@ export class HttpClient {
     if (remaining > 0) return { remaining };
     const state = this.#getCircuit();
     if (state.trippedAt === undefined) return { remaining: 0 };
-    const lease = this.#cfg.now() + this.#cfg.timeoutMs + PROBE_LEASE_MARGIN_MS;
+    const leaseMs = this.#cfg.timeoutMs + PROBE_LEASE_MARGIN_MS;
     const token = randomUUID();
-    this.#setCircuit({
+    const claimed = this.#setCircuit({
       ...this.#carry(state),
       failures: Math.max(0, this.#threshold(state) - 1),
       trippedAt: state.trippedAt,
-      probeUntil: lease,
+      probeUntil: this.#cfg.now() + leaseMs,
       probeToken: token,
     });
+    if (!claimed) throw new KaseyaVsaxAuthCircuitOpenError(leaseMs);
     return { remaining: 0, token };
   }
 
   /**
    * Extend a held probe lease (by `extraMs` plus one request timeout) so retry backoff cannot let a second probe in.
-   * Returns false (ownership lost) if the lease was reset or claimed by another caller meanwhile.
+   * Returns false (ownership lost) if the token no longer matches or the store refuses the renewal.
    */
   #renewProbe(probe: ProbeState, extraMs = 0): boolean {
     const state = this.#getCircuit();
     if (!this.#ownsProbe(state, probe)) return false;
     const renewed = this.#cfg.now() + extraMs + this.#cfg.timeoutMs + PROBE_LEASE_MARGIN_MS;
-    this.#setCircuit({ ...state, probeUntil: renewed });
-    return true;
+    return this.#setCircuit({ ...state, probeUntil: renewed });
   }
 
   /** True only if the stored probe token is the one this call was issued (tokens are unique per probe and generation). */

@@ -9,7 +9,7 @@ import {
   type KaseyaVsaxClient,
   type KaseyaVsaxConfig,
 } from '../../src/index.js';
-import { createAuthCircuitStore, type AuthCircuitState } from '../../src/index.js';
+import { createAuthCircuitStore, type AuthCircuitState, type AuthCircuitStore } from '../../src/index.js';
 import { createHash } from 'node:crypto';
 import { assertClean, makeClient, newFetch, ok, res, TOKEN_ID, TOKEN_SECRET, type FetchMock } from '../helpers.js';
 
@@ -139,6 +139,46 @@ describe('auth circuit breaker', () => {
       expect(f).toHaveBeenCalledTimes(2);
       return { f, client, advance: (ms: number): void => void (now += ms) };
     };
+
+    const storeWithProbeLimit = (allowedWrites: number): AuthCircuitStore => {
+      const store = createAuthCircuitStore();
+      return {
+        ...store,
+        set(key, state): void {
+          if (state.probeToken !== undefined && allowedWrites-- <= 0) throw new Error('probe write refused');
+          store.set(key, state);
+        },
+      };
+    };
+
+    it('refuses a half-open probe when the store rejects its claim', async () => {
+      const { f, client, advance } = await setup({ authCircuitStore: storeWithProbeLimit(0), timeoutMs: 1000 });
+      advance(COOLDOWN + 1);
+      f.mockClear();
+      const call = client.devices.list();
+      await expect(call).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      await expect(call).rejects.toMatchObject({ retryAfterMs: 2000 });
+      expect(f).not.toHaveBeenCalled();
+    });
+
+    it.each([500, 2100])('refuses a retry after failed renewal and %i ms of backoff', async (elapsed) => {
+      const store = storeWithProbeLimit(1);
+      const write = vi.spyOn(store, 'set');
+      const sleep = vi.fn(() => {
+        advance(elapsed);
+        return Promise.resolve();
+      });
+      const { f, client, advance } = await setup({ authCircuitStore: store, timeoutMs: 1000, sleep });
+      advance(COOLDOWN + 1);
+      write.mockClear();
+      f.mockClear().mockResolvedValueOnce(res(503)).mockResolvedValueOnce(ok([]));
+
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(sleep).toHaveBeenCalledOnce();
+      // After expiry, admission must attempt a fresh claim in addition to the claim and renewal.
+      expect(write).toHaveBeenCalledTimes(elapsed > 2000 ? 3 : 2);
+      expect(f).toHaveBeenCalledOnce();
+    });
 
     it('admits only one of two concurrent calls after the cooldown', async () => {
       const { f, client, advance } = await setup();
