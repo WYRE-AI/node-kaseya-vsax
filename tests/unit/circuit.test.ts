@@ -352,12 +352,15 @@ describe('auth circuit breaker', () => {
       }
     });
 
-    it('does not evict entries with recorded failures beyond 10k', () => {
+    it('refuses a new key instead of evicting entries with recorded failures at the 10k cap', () => {
       const store = createAuthCircuitStore();
-      for (let i = 0; i <= 10_000; i++) store.set(`k${i}`, { failures: 1 });
+      for (let i = 0; i < 10_000; i++) store.set(`k${i}`, { failures: 1 });
+      expect(() => store.set('k10000', { failures: 1 })).toThrow(/full/);
       expect(store.get('k0')).toEqual({ failures: 1 });
-      expect(store.get('k1')).toEqual({ failures: 1 });
-      expect(store.get('k10000')).toEqual({ failures: 1 });
+      expect(store.get('k9999')).toEqual({ failures: 1 });
+      expect(store.get('k10000')).toBeUndefined();
+      store.set('k0', { failures: 2 }); // existing keys can still be updated
+      expect(store.get('k0')).toEqual({ failures: 2 });
     });
   });
 
@@ -440,12 +443,77 @@ describe('auth circuit breaker', () => {
       expect(store.get('probe')).toEqual({ failures: 1, trippedAt: 5, probeUntil: 99 });
     });
 
-    it('the in-memory store still evicts idle entries beyond 10k', () => {
+    it('the in-memory store prunes idle entries to stay within the 10k cap', () => {
       const store = createAuthCircuitStore();
       for (let i = 0; i <= 10_000; i++) store.set('k' + String(i), { failures: 0 });
-      expect(store.get('k0')).toBeUndefined();
-      expect(store.get('k1')).toEqual({ failures: 0 });
       expect(store.get('k10000')).toEqual({ failures: 0 });
+      expect(store.hasCapacity?.('another')).toBe(true);
+    });
+
+    it('a full store of protected entries fails closed for a new key', async () => {
+      const store = createAuthCircuitStore();
+      for (let i = 0; i < 10_000; i++) store.set('busy' + String(i), { failures: 1 });
+      const f = newFetch().mockResolvedValue(ok([]));
+      const { client } = makeClient(f, { authCircuitStore: store });
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f).not.toHaveBeenCalled();
+    });
+
+    it('a 401 is recorded even when the response body fails', async () => {
+      const broken = (): Promise<Response> => {
+        const r = res(401);
+        Object.defineProperty(r, 'text', { value: () => Promise.reject(new Error('body stream failed')) });
+        return Promise.resolve(r);
+      };
+      const f = newFetch().mockImplementation(broken);
+      const { client } = makeClient(f);
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthenticationError);
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthenticationError);
+      expect(client.authCircuitOpen).toBe(true);
+      await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(f).toHaveBeenCalledTimes(2);
+    });
+
+    it('a pre-reset probe finishing later cannot release the replacement probe', async () => {
+      let now = 1_000_000;
+      const store = createAuthCircuitStore();
+      const oldResp = deferred();
+      const newResp = deferred();
+      const f = newFetch().mockImplementation(() => Promise.resolve(res(401)));
+      const { client: oldClient } = makeClient(f, { now: () => now, authCooldownMs: COOLDOWN, authCircuitStore: store });
+      await oldClient.devices.list().catch(() => undefined);
+      await oldClient.devices.list().catch(() => undefined);
+      now += COOLDOWN + 1;
+      f.mockImplementationOnce(() => oldResp.promise);
+      const oldProbe = oldClient.devices.list().catch((e: unknown) => e);
+      await tick();
+
+      oldClient.resetAuthCircuit();
+      const g = newFetch().mockImplementation(() => Promise.resolve(res(401)));
+      const { client: replacement } = makeClient(g, {
+        now: () => now,
+        authCooldownMs: COOLDOWN,
+        authCircuitStore: store,
+      });
+      await replacement.devices.list().catch(() => undefined);
+      await replacement.devices.list().catch(() => undefined);
+      now += COOLDOWN + 1;
+      g.mockImplementationOnce(() => newResp.promise);
+      const newProbe = replacement.devices.list();
+      await tick();
+      expect(g).toHaveBeenCalledTimes(3);
+
+      // Old probe ends with a non-auth outcome; its finalizer must not release the replacement probe.
+      oldResp.resolve(res(500));
+      await oldProbe;
+      const h = newFetch().mockResolvedValue(ok([]));
+      const { client: other } = makeClient(h, { now: () => now, authCooldownMs: COOLDOWN, authCircuitStore: store });
+      await expect(other.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthCircuitOpenError);
+      expect(h).not.toHaveBeenCalled();
+
+      newResp.resolve(ok([]));
+      await expect(newProbe).resolves.toEqual([]);
+      expect(replacement.authCircuitOpen).toBe(false);
     });
 
     it('a pre-reset retry does not take the new generation probe slot', async () => {

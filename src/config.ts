@@ -39,6 +39,11 @@ export interface AuthCircuitState {
   failureThreshold?: number;
   /** Cooldown (ms) pinned for a shared key together with `failureThreshold`. Shared stores must persist this field. */
   cooldownMs?: number;
+  /**
+   * Unique ownership token of the current half-open probe. Release, renewal and verdicts match this token,
+   * not the lease deadline. Shared stores must persist this field.
+   */
+  probeToken?: string;
 }
 
 /**
@@ -53,36 +58,51 @@ export interface AuthCircuitStore {
   set(key: string, state: AuthCircuitState): void;
   /** Remove the state for a key. */
   delete(key: string): void;
+  /**
+   * Optional. False when a new key cannot be stored because the store is full of protected entries.
+   * The client then refuses to send (fails closed) for a key that has no entry.
+   */
+  hasCapacity?(key: string): boolean;
 }
 
 /** Maximum entries kept by the in-memory circuit store. */
 export const AUTH_CIRCUIT_STORE_MAX_ENTRIES = 10_000;
 
 /**
- * In-memory {@link AuthCircuitStore} bounded to 10k entries (oldest-written evicted first).
- * Entries that still matter are never evicted: an open circuit (cooldown or probe), a non-zero failure
- * count, or a non-zero credential generation. Only idle entries (failures 0, not tripped, generation 0)
- * are removed to enforce the cap, so the store can exceed 10k entries while more than 10k keys hold such state.
+ * In-memory {@link AuthCircuitStore} with a hard cap of 10k entries.
+ * Idle entries (failures 0, not tripped, generation 0) are pruned first. Protected entries (open circuit,
+ * recorded failures, reset generation) are never evicted. If the store is still full, a new key is refused:
+ * set() throws, and hasCapacity() returns false so the client fails closed instead of sending untracked credentials.
  */
 export function createAuthCircuitStore(): AuthCircuitStore {
   const map = new Map<string, AuthCircuitState>();
+  const idle = (v: AuthCircuitState): boolean =>
+    v.failures === 0 && v.trippedAt === undefined && v.probeUntil === undefined && (v.generation ?? 0) === 0;
+  const pruneIdle = (): void => {
+    for (const [k, v] of map) {
+      if (idle(v)) map.delete(k);
+    }
+  };
   return {
+    hasCapacity: (key: string): boolean => {
+      if (map.has(key)) return true;
+      if (map.size < AUTH_CIRCUIT_STORE_MAX_ENTRIES) return true;
+      pruneIdle();
+      return map.size < AUTH_CIRCUIT_STORE_MAX_ENTRIES;
+    },
     get: (key): AuthCircuitState | undefined => {
       const s = map.get(key);
       return s === undefined ? undefined : { ...s };
     },
     set: (key, state): void => {
-      map.delete(key); // re-insert so the most recently written entry is evicted last
-      map.set(key, { ...state });
-      if (map.size > AUTH_CIRCUIT_STORE_MAX_ENTRIES) {
-        for (const [k, v] of map) {
-          if (map.size <= AUTH_CIRCUIT_STORE_MAX_ENTRIES) break;
-          if (k === key) continue;
-          const idle =
-            v.failures === 0 && v.trippedAt === undefined && v.probeUntil === undefined && (v.generation ?? 0) === 0;
-          if (idle) map.delete(k);
+      if (!map.has(key) && map.size >= AUTH_CIRCUIT_STORE_MAX_ENTRIES) {
+        pruneIdle();
+        if (map.size >= AUTH_CIRCUIT_STORE_MAX_ENTRIES) {
+          throw new Error('auth circuit store is full');
         }
       }
+      map.delete(key);
+      map.set(key, { ...state });
     },
     delete: (key): void => {
       map.delete(key);

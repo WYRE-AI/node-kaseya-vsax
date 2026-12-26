@@ -3,7 +3,7 @@
  * circuit breaker, rate-limit tracking, envelope unwrapping and error mapping.
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { AuthCircuitState, ResolvedConfig } from './config.js';
 import { API_PATH_PREFIX } from './config.js';
 import {
@@ -137,10 +137,13 @@ function headerInt(headers: Headers, name: string): number | undefined {
   return raw.trim() !== '' && Number.isFinite(n) ? n : undefined;
 }
 
-/** Per-call breaker bookkeeping: the held half-open probe lease and the credential generation at admission. */
+/** Per-call breaker bookkeeping: the held half-open probe's ownership token and the credential generation at admission. */
 interface ProbeState {
-  lease?: number;
+  /** Unique token of the probe this call holds; ownership is decided by this token, never by the lease deadline. */
+  token?: string;
   generation?: number;
+  /** Set once this attempt's 401 has been recorded, so a later body failure does not count it twice. */
+  recorded401?: boolean;
 }
 
 /** HTTP client bound to one tenant. Secrets live only in `#` fields. */
@@ -228,44 +231,50 @@ export class HttpClient {
    * Admit a caller. After the cooldown exactly one caller claims the half-open probe (returned as `lease`);
    * others are told to wait until the probe lease ends.
    */
-  #admit(): { remaining: number; lease?: number } {
+  #admit(): { remaining: number; token?: string } {
     const remaining = this.#circuitRemainingMs();
     if (remaining > 0) return { remaining };
     const state = this.#getCircuit();
     if (state.trippedAt === undefined) return { remaining: 0 };
     const lease = this.#cfg.now() + this.#cfg.timeoutMs + PROBE_LEASE_MARGIN_MS;
+    const token = randomUUID();
     this.#setCircuit({
       ...this.#carry(state),
       failures: Math.max(0, this.#threshold(state) - 1),
       trippedAt: state.trippedAt,
       probeUntil: lease,
+      probeToken: token,
     });
-    return { remaining: 0, lease };
+    return { remaining: 0, token };
   }
 
   /**
    * Extend a held probe lease (by `extraMs` plus one request timeout) so retry backoff cannot let a second probe in.
    * Returns false (ownership lost) if the lease was reset or claimed by another caller meanwhile.
    */
-  #renewProbe(lease: number, probe: { lease?: number }, extraMs = 0): boolean {
+  #renewProbe(probe: ProbeState, extraMs = 0): boolean {
     const state = this.#getCircuit();
-    if (state.probeUntil !== lease) return false;
+    if (!this.#ownsProbe(state, probe)) return false;
     const renewed = this.#cfg.now() + extraMs + this.#cfg.timeoutMs + PROBE_LEASE_MARGIN_MS;
     this.#setCircuit({ ...state, probeUntil: renewed });
-    probe.lease = renewed;
     return true;
   }
 
+  /** True only if the stored probe token is the one this call was issued (tokens are unique per probe and generation). */
+  #ownsProbe(state: AuthCircuitState, probe: ProbeState): boolean {
+    return probe.token !== undefined && state.probeToken === probe.token;
+  }
+
   /** Sleep before a retry; a probe holder first extends its lease to cover the sleep plus the next attempt. */
-  async #probeSafeSleep(ms: number, probe: { lease?: number }): Promise<void> {
-    if (probe.lease !== undefined && !this.#renewProbe(probe.lease, probe, ms)) probe.lease = undefined;
+  async #probeSafeSleep(ms: number, probe: ProbeState): Promise<void> {
+    if (probe.token !== undefined && !this.#renewProbe(probe, ms)) probe.token = undefined;
     await this.#cfg.sleep(ms);
   }
 
   /** Give up a probe without a verdict so the next caller can probe (no-op if the probe already resolved). */
-  #releaseProbe(lease: number): void {
+  #releaseProbe(probe: ProbeState): void {
     const state = this.#getCircuit();
-    if (state.probeUntil !== lease) return;
+    if (!this.#ownsProbe(state, probe)) return;
     const released: AuthCircuitState = { ...this.#carry(state), failures: state.failures };
     if (state.trippedAt !== undefined) released.trippedAt = state.trippedAt;
     this.#setCircuit(released);
@@ -300,9 +309,7 @@ export class HttpClient {
     if (state.trippedAt !== undefined) {
       // Already tripped: only the request holding the current probe may re-trip (new cooldown, probe released).
       // A late 401 from a request admitted before the trip must not restart the cooldown or revoke a live probe.
-      const ownsProbe =
-        probe.lease !== undefined && state.probeUntil === probe.lease && state.probeUntil > this.#cfg.now();
-      if (!ownsProbe) return;
+      if (!this.#ownsProbe(state, probe)) return;
     }
     const failures = state.failures + 1;
     const next: AuthCircuitState = { ...this.#carry(state), failures };
@@ -323,12 +330,25 @@ export class HttpClient {
   #recordAuthSuccess(probe: ProbeState): void {
     if (this.#isStale(probe)) return;
     const state = this.#getCircuit();
-    if (state.trippedAt !== undefined && (probe.lease === undefined || state.probeUntil !== probe.lease)) return;
+    if (state.trippedAt !== undefined && !this.#ownsProbe(state, probe)) return;
     if (state.failures !== 0 || state.trippedAt !== undefined || state.probeUntil !== undefined) {
       // Closing drops the pinned policy so the next trip can adopt the current configuration.
       const closed: AuthCircuitState = { failures: 0 };
       if (state.generation !== undefined) closed.generation = state.generation;
       this.#setCircuit(closed);
+    }
+  }
+
+  /**
+   * Fail closed when a shared store cannot hold this key: if the key has no entry and the store is full of
+   * protected entries, sending would leave any 401 untracked, so refuse instead.
+   */
+  #assertStoreCapacity(): void {
+    const store = this.#cfg.authCircuitStore;
+    if (this.#circuitKey === undefined || store?.hasCapacity === undefined) return;
+    if (store.get(this.#circuitKey) !== undefined) return;
+    if (!store.hasCapacity(this.#circuitKey)) {
+      throw new KaseyaVsaxAuthCircuitOpenError(this.#cfg.authCooldownMs);
     }
   }
 
@@ -356,11 +376,11 @@ export class HttpClient {
 
   async #execute<T>(method: string, url: string, path: string, body: unknown): Promise<Envelope<T>> {
     const base: KaseyaVsaxErrorOptions = { method, path };
-    const probe: ProbeState = {}; // lease is set while this call holds the half-open probe
+    const probe: ProbeState = {}; // token is set while this call holds the half-open probe
     try {
       return await this.#attempts<T>(method, url, body, base, probe);
     } finally {
-      if (probe.lease !== undefined) this.#releaseProbe(probe.lease);
+      if (probe.token !== undefined) this.#releaseProbe(probe);
     }
   }
 
@@ -372,8 +392,8 @@ export class HttpClient {
     probe: ProbeState,
   ): Promise<Envelope<T>> {
     for (let attempt = 0; ; attempt++) {
-      if (probe.lease !== undefined && !this.#renewProbe(probe.lease, probe)) probe.lease = undefined;
-      if (probe.lease === undefined) {
+      if (probe.token !== undefined && !this.#renewProbe(probe)) probe.token = undefined;
+      if (probe.token === undefined) {
         // A retry of a call admitted before a reset must not take the new generation's probe slot: its
         // verdict would be ignored, but current callers would be refused while it holds the slot.
         if (probe.generation !== undefined && this.#isStale(probe)) {
@@ -387,13 +407,22 @@ export class HttpClient {
         }
         const admission = this.#admit();
         if (admission.remaining > 0) throw new KaseyaVsaxAuthCircuitOpenError(admission.remaining);
-        probe.lease = admission.lease;
+        probe.token = admission.token;
       }
       // Credential generation this call was first admitted under; retries keep it so a reset mid-call
       // still fences this call's later verdicts.
       probe.generation ??= this.#getCircuit().generation ?? 0;
 
-      const { response, text } = await this.#fetchOnce(method, url, body, base);
+      probe.recorded401 = false;
+      this.#assertStoreCapacity();
+      const { response, text } = await this.#fetchOnce(method, url, body, base, (status) => {
+        // Record auth verdicts from the status line, before the body is read: a body that fails or
+        // times out must not hide a 401 from the breaker.
+        if (status === 401) {
+          this.#recordAuthFailure(probe);
+          probe.recorded401 = true;
+        }
+      });
       this.#captureRateLimit(response.headers);
       const status = response.status;
 
@@ -416,7 +445,7 @@ export class HttpClient {
       if (detailText !== '') errBase.detail = detailText;
 
       if (status === 401) {
-        this.#recordAuthFailure(probe);
+        if (!probe.recorded401) this.#recordAuthFailure(probe);
         throw new KaseyaVsaxAuthenticationError(`Authentication failed (401)${detail}`, errBase);
       }
       if (status === 403) throw new KaseyaVsaxForbiddenError(`Forbidden (403)${detail}`, errBase);
@@ -463,6 +492,7 @@ export class HttpClient {
     url: string,
     body: unknown,
     base: KaseyaVsaxErrorOptions,
+    onStatus: (status: number) => void,
   ): Promise<{ response: Response; text: string }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.#cfg.timeoutMs);
@@ -487,7 +517,20 @@ export class HttpClient {
           { ...base, status: response.status === 0 ? undefined : response.status },
         );
       }
-      const text = await response.text();
+      onStatus(response.status);
+      let text: string;
+      try {
+        text = await response.text();
+      } catch (bodyErr) {
+        // The status is already known: surface it instead of a generic timeout/network error.
+        if (response.status === 401) {
+          throw new KaseyaVsaxAuthenticationError('Authentication failed (401)', { ...base, status: 401 });
+        }
+        if (response.status === 403) {
+          throw new KaseyaVsaxForbiddenError('Forbidden (403)', { ...base, status: 403 });
+        }
+        throw bodyErr;
+      }
       return { response, text };
     } catch (err) {
       if (err instanceof KaseyaVsaxError) throw err;
