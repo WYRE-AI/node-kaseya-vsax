@@ -85,13 +85,16 @@ Resources: `devices`, `assets`, `automation.{scripts,tasks,workflows}`, `notific
   cooldown (5 min) elapses. 403 does not count: it throws `KaseyaVsaxForbiddenError` and leaves the circuit
   closed. 401/403 are never retried. A success resets the counter. After the cooldown the circuit is
   **half-open and admits exactly one probe request**: concurrent callers (including other clients sharing the
-  store) get `KaseyaVsaxAuthCircuitOpenError` until the probe finishes. A 2xx closes the circuit, a 401
-  re-trips it for a new cooldown, and any other outcome (other HTTP error, network error, timeout) releases the
-  probe so the next caller can probe. The probe is leased for `timeoutMs` plus a 1s margin (renewed to cover any retry
+  store) get `KaseyaVsaxAuthCircuitOpenError` while the probe holds the lease. A 2xx closes the circuit and
+  a 401 starts a new cooldown as soon as the status arrives, even if the body later fails or times out.
+  If the call ends without either status, it releases the probe for the next caller.
+  The probe is leased for `timeoutMs` plus a 1s margin (renewed to cover any retry
   backoff), so a crashed probe cannot wedge the circuit.
 - **Shared circuits.** Pass the same `authCircuitStore` from `createAuthCircuitStore()` to clients using the same
   host and token ID. The key contains the host and a hash of the token ID. The first 401 pins the threshold
   and cooldown until the circuit closes. Only a 2xx from the current probe counts as a successful recovery.
+  Verdict writes to custom stores are best-effort. If a store refuses to clear failures after a 2xx,
+  earlier failures remain counted. This conservative behavior can trip the breaker sooner.
   Each logical call reserves capacity before sending and holds it through retries. Reservations count toward
   the 10,000-key limit. With spare capacity, admitting a key reclaims nothing. A circuit whose cooldown
   has elapsed stays half-open and admits a single probe.

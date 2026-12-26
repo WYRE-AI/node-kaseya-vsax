@@ -5,6 +5,7 @@ import {
   KaseyaVsaxConfigError,
   KaseyaVsaxError,
   KaseyaVsaxForbiddenError,
+  KaseyaVsaxNetworkError,
   KaseyaVsaxTimeoutError,
   type KaseyaVsaxClient,
   type KaseyaVsaxConfig,
@@ -66,6 +67,46 @@ describe('auth circuit breaker', () => {
     await client.devices.list();
     expect(client.authCircuitOpen).toBe(false);
     expect(f).toHaveBeenCalledTimes(4);
+  });
+
+  it('a delayed 2xx body cannot clear a 401 received after the 2xx status', async () => {
+    let started!: () => void;
+    let release!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const response = ok([]);
+    const read = response.text.bind(response);
+    response.text = async (): Promise<string> => {
+      started();
+      await pending;
+      return read();
+    };
+    const f = newFetch().mockResolvedValueOnce(response).mockResolvedValueOnce(res(401)).mockResolvedValueOnce(res(401));
+    const { client } = makeClient(f, { authFailureThreshold: 2 });
+
+    const first = client.devices.list();
+    await reading;
+    await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthenticationError);
+    expect(client.authCircuitOpen).toBe(false);
+    release();
+    await expect(first).resolves.toEqual([]);
+    await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthenticationError);
+    expect(client.authCircuitOpen).toBe(true);
+  });
+
+  it('a 2xx resets failures even when reading its body fails', async () => {
+    const broken = ok([]);
+    broken.text = (): Promise<string> => Promise.reject(new Error('body stream failed'));
+    const f = newFetch().mockResolvedValueOnce(res(401)).mockResolvedValueOnce(broken).mockResolvedValueOnce(res(401));
+    const { client } = makeClient(f);
+    await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthenticationError);
+    await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxNetworkError);
+    await expect(client.devices.list()).rejects.toBeInstanceOf(KaseyaVsaxAuthenticationError);
+    expect(client.authCircuitOpen).toBe(false);
   });
 
   it('resetAuthCircuit() closes the breaker', async () => {
@@ -208,12 +249,23 @@ describe('auth circuit breaker', () => {
       expect(f).toHaveBeenCalledTimes(2);
     });
 
-    it('leaves a replacement probe intact when ownership changes before cleanup', async () => {
+    const refuseRenewalBeforeCleanup = (change: () => void): AuthCircuitStore => {
       const store = refuseProbeWrite(2, () => {
-        queueMicrotask(() => {
-          const state = store.get(key())!;
-          store.set(key(), { ...state, probeToken: 'replacement', probeUntil: 2_000_000 });
+        // Renewal must still see its own token and throw, then cleanup must see the change.
+        vi.spyOn(store, 'get').mockImplementationOnce((key) => {
+          const snapshot = get(key);
+          change();
+          return snapshot;
         });
+      });
+      const get = store.get.bind(store);
+      return store;
+    };
+
+    it('leaves a replacement probe intact when ownership changes before cleanup', async () => {
+      const store = refuseRenewalBeforeCleanup(() => {
+        const state = store.get(key())!;
+        store.set(key(), { ...state, probeToken: 'replacement', probeUntil: 2_000_000 });
       });
       const { f, client, advance } = await setup({ authCircuitStore: store });
       advance(COOLDOWN + 1);
@@ -224,7 +276,7 @@ describe('auth circuit breaker', () => {
     });
 
     it('preserves a reset fence installed after refused renewal and before cleanup', async () => {
-      const store = refuseProbeWrite(2, () => queueMicrotask(() => client.resetAuthCircuit()));
+      const store = refuseRenewalBeforeCleanup(() => client.resetAuthCircuit());
       const { f, client, advance } = await setup({ authCircuitStore: store });
       advance(COOLDOWN + 1);
       // Another outstanding call keeps the fence live after this probe settles.

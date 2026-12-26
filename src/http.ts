@@ -450,28 +450,18 @@ export class HttpClient {
 
       probe.recorded401 = false;
       const { response, text } = await this.#fetchOnce(method, url, body, base, (status) => {
-        // Record auth verdicts from the status line, before the body is read: a body that fails or
-        // times out must not hide a 401 from the breaker.
+        // Record verdicts in status arrival order, even if bodies finish out of order or fail.
         if (status === 401) {
           this.#recordAuthFailure(probe);
           probe.recorded401 = true;
+        } else if (status >= 200 && status < 300) {
+          this.#recordAuthSuccess(probe);
         }
       });
       this.#captureRateLimit(response.headers);
       const status = response.status;
 
-      if (status >= 200 && status < 300) {
-        let parsed: Envelope<T>;
-        try {
-          parsed = this.#parseSuccess<T>(text, base, status);
-        } catch (err) {
-          // Auth succeeded (2xx) even if the body is unusable; apply the same ownership rules.
-          this.#recordAuthSuccess(probe);
-          throw err;
-        }
-        this.#recordAuthSuccess(probe);
-        return parsed;
-      }
+      if (status >= 200 && status < 300) return this.#parseSuccess<T>(text, base, status);
 
       const errBase: KaseyaVsaxErrorOptions = { ...base, body: sanitizeBody(text, this.#secrets) };
       const detailText = this.#detailText(text);
