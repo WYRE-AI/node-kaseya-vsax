@@ -106,18 +106,22 @@ Webhook creation and updates require `WebhookRequest.Url`.
   has elapsed stays half-open and admits a single probe.
 - **Capacity pressure.** When a new key needs a slot in a full store, the built-in store first removes idle
   entries, then stale untripped failures if needed. Only if still full does it
-  reclaim tripped circuits whose cooldown has elapsed and that have no live probe or in-flight calls.
-  Reclaiming a tripped circuit with a nonzero generation leaves a closed marker. This intentional exception to single-probe
-  recovery lets a store filled with bad credentials admit new keys without a restart. If all slots remain
+  reclaim one tripped circuit with generation zero, an elapsed cooldown, no live probe and no
+  in-flight calls. Tripped circuits with a nonzero generation keep their single-probe recovery
+  even under capacity pressure. If all slots remain
   protected, new keys fail with `KaseyaVsaxAuthCircuitOpenError` before fetch. Explicit `reclaim(now)`
   can clean up idle and stale untripped state but always preserves tripped circuits.
-- **Credential rotation.** Call `resetAuthCircuit()` on the replacement client. A successful reset
+- **Credential rotation.** Create the replacement client and call `resetAuthCircuit()` on it.
+  Reset synchronously compares the caller's generation with the stored generation before advancing it.
+  If two clients share a generation, the first successful reset wins. The other client's reset throws
+  `KaseyaVsaxAuthCircuitOpenError` without changing the store or its binding. A successful reset
   binds the caller to a new generation and retires every other existing client sharing the same
   store, host and token ID, even if it has the same secret. Retired clients reject every later send
   with `KaseyaVsaxAuthCircuitOpenError` without calling fetch. This includes new requests, retries
   and later pages of existing iterators. Clients created after the reset bind to the current generation,
-  so construct them with the replacement secret. If you fixed credentials server-side and want to
-  keep using the same client, call `resetAuthCircuit()` on that client.
+  so construct them with the replacement secret. They can reset that generation later.
+  If you fixed credentials server-side and want to keep using the same client, call
+  `resetAuthCircuit()` on that client.
   Even on the calling client or a local circuit, pending attempts and retries admitted before reset
   cannot send. Reset cannot cancel a request already sent. Its 401 or 2xx verdict is ignored.
   If the store write fails, reset throws and the caller keeps its previous binding.

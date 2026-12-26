@@ -209,12 +209,15 @@ export class HttpClient {
    * bind to the current generation. After a server-side fix, reset the client you want to keep.
    * Pending attempts and retries from the previous generation are refused. Requests already
    * sent cannot be cancelled, and their verdicts are ignored. A failed store write throws
-   * without rebinding this client.
+   * without rebinding this client. Only a client bound to the current generation can reset.
+   * A retired client throws KaseyaVsaxAuthCircuitOpenError without changing the circuit.
    */
   resetAuthCircuit(): void {
     const current = this.#readCircuit();
+    const generation = current?.generation ?? 0;
+    this.#assertBound(generation, 'reset');
     const next = this.#carry(current ?? { failures: 0 }, false);
-    next.generation = (current?.generation ?? 0) + 1;
+    next.generation = generation + 1;
     // Legacy entries can count newer calls without knowing how many older calls remain.
     if (this.#cfg.authCircuitStore !== undefined && (!current || current.preResetInFlight !== undefined)) {
       // inFlight already includes older generations. Count each outstanding call just once.
@@ -351,11 +354,13 @@ export class HttpClient {
     return probe.generation !== (this.#getCircuit().generation ?? 0);
   }
 
-  #assertBound(generation: number): void {
+  #assertBound(generation: number, operation: 'send' | 'reset' = 'send'): void {
     if (this.#boundGeneration !== generation) {
       throw new KaseyaVsaxAuthCircuitOpenError(
         this.#circuitRemainingMs(),
-        "This client's credential was retired by a reset on another client. This attempt was not sent.",
+        operation === 'reset'
+          ? "This client's credential was retired by a reset on another client. The circuit was not reset."
+          : "This client's credential was retired by a reset on another client. This attempt was not sent.",
       );
     }
   }

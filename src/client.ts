@@ -118,7 +118,8 @@ export class KaseyaVsaxClient {
    * bind to the current generation. After a server-side fix, reset the client you want to keep.
    * Pending attempts and retries from the previous generation are refused. Requests already
    * sent cannot be cancelled, and their verdicts are ignored. A failed store write throws
-   * without rebinding this client.
+   * without rebinding this client. Only a client bound to the current generation can reset.
+   * A retired client throws KaseyaVsaxAuthCircuitOpenError without changing the circuit.
    */
   resetAuthCircuit(): void {
     this.#http.resetAuthCircuit();

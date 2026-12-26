@@ -94,7 +94,7 @@ const DEFAULT_COOLDOWN_MS = 300_000;
 /**
  * In-memory {@link AuthCircuitStore} with a hard cap of 10k entries.
  * Reservations count toward the cap. Only capacity pressure or explicit reclamation expires stale state.
- * Only a full store admitting a new key may reclaim unoccupied half-open circuits as a last resort.
+ * Only a full store admitting a new key may reclaim unoccupied generation-zero half-open circuits as a last resort.
  */
 export function createAuthCircuitStore(): AuthCircuitStore {
   const map = new Map<string, AuthCircuitState>();
@@ -131,15 +131,11 @@ export function createAuthCircuitStore(): AuthCircuitStore {
   // Keep explicit reclamation separate so it never disrupts single-probe recovery.
   const reclaimHalfOpen = (now: number): void => {
     for (const [key, v] of map) {
-      if (v.trippedAt === undefined || (v.inFlight ?? 0) !== 0) continue;
+      if (fenceActive(v) || v.trippedAt === undefined || (v.inFlight ?? 0) !== 0) continue;
       if (now < v.trippedAt + (v.cooldownMs ?? DEFAULT_COOLDOWN_MS)) continue;
       if (v.probeUntil !== undefined && v.probeUntil > now) continue;
-      if (fenceActive(v)) {
-        map.set(key, closedMarker(v));
-      } else {
-        map.delete(key);
-        return; // One free slot ends the pressure. Keep other half-open circuits intact.
-      }
+      map.delete(key);
+      return; // One free slot ends the pressure. Keep other half-open circuits intact.
     }
   };
   const hasCapacity = (key: string, now?: number): boolean => {
